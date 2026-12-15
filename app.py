@@ -1,13 +1,49 @@
 import os, re, tempfile, urllib.request
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, send_file, Response
 import yt_dlp
+
+def detect_platform(url):
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith("youtube.com") or host.endswith("youtu.be"):
+        return "YouTube"
+    if host.endswith("instagram.com"):
+        return "Instagram"
+    if host.endswith("facebook.com") or host.endswith("fb.watch"):
+        return "Facebook"
+    if host.endswith("x.com") or host.endswith("twitter.com"):
+        return "X"
+    if host.endswith("tiktok.com"):
+        return "TikTok"
+    return "Other"
+
+def cover_label(platform):
+    if platform == "Instagram":
+        return "Reel Cover"
+    if platform == "YouTube":
+        return "Thumbnail"
+    return "Cover / Thumbnail"
+
+def best_thumbnails(info):
+    thumbs = [t for t in (info.get("thumbnails") or []) if t.get("url")]
+    thumbs.sort(key=lambda t: (t.get("width") or 0) * (t.get("height") or 0), reverse=True)
+    urls = [t["url"] for t in thumbs]
+    if info.get("thumbnail") and info["thumbnail"] not in urls:
+        urls.insert(0, info["thumbnail"])
+    return urls
 
 app = Flask(__name__)
 DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-def clean_error(e):
+def clean_error(e, url=""):
     msg = str(e)
+    low = msg.lower()
+    if detect_platform(url) == "Instagram" and any(s in low for s in (
+            "login", "log in", "cookies", "checkpoint", "empty media response",
+            "rate-limit", "rate limit", "429", "403", "not available for anonymous")):
+        return ("Instagram is asking for login for this reel, so it cannot be downloaded here. "
+                "Public reels usually work; private-account reels cannot be downloaded.")
     if "Private video" in msg or "private" in msg.lower():
         return "This video is private, so it cannot be downloaded."
     if "age" in msg.lower() and ("confirm" in msg.lower() or "restrict" in msg.lower()):
@@ -35,22 +71,32 @@ def api_info():
     url = (request.json or {}).get("url", "").strip()
     if not url.startswith("http"):
         return jsonify(error="Paste a valid video link first."), 400
+    platform = detect_platform(url)
     try:
         info = get_info(url)
     except Exception as e:
-        return jsonify(error=clean_error(e)), 400
-    formats = []
+        return jsonify(error=clean_error(e, url), platform=platform), 400
+    # One entry per resolution, prefer H.264 (plays everywhere) at same size.
+    by_size = {}
     for f in info.get("formats") or []:
-        if f.get("vcodec") not in (None, "none") and f.get("height"):
-            formats.append({"height": f["height"], "ext": f.get("ext")})
-    heights = sorted({f["height"] for f in formats}, reverse=True)
-    thumb = info.get("thumbnail")
-    if info.get("extractor_key") == "Youtube" and info.get("id"):
+        if f.get("vcodec") in (None, "none") or not f.get("height"):
+            continue
+        w, h = f.get("width") or f["height"], f["height"]
+        label = min(w, h)
+        cur = by_size.get((w, h))
+        if cur is None or str(f.get("vcodec", "")).startswith("avc1"):
+            by_size[(w, h)] = {"label": label, "width": w, "height": h,
+                                "format_id": f.get("format_id"), "ext": f.get("ext")}
+    qualities = sorted(by_size.values(), key=lambda q: q["label"])
+    thumbs = best_thumbnails(info)
+    thumb = thumbs[0] if thumbs else None
+    if platform == "YouTube" and info.get("id"):
         thumb = f"https://i.ytimg.com/vi/{info['id']}/hqdefault.jpg"
     return jsonify(
         title=info.get("title"), thumbnail=thumb,
-        duration=info.get("duration"), uploader=info.get("uploader"),
-        extractor=info.get("extractor_key"), qualities=heights,
+        duration=info.get("duration"), uploader=info.get("uploader") or info.get("channel"),
+        extractor=info.get("extractor_key"), qualities=qualities,
+        platform=platform, cover_label=cover_label(platform),
     )
 
 @app.route("/api/download")
@@ -59,19 +105,19 @@ def api_download():
     kind = request.args.get("kind", "video")
     if not url.startswith("http"):
         return "Paste a valid video link first.", 400
-    if kind == "thumbnail":
+    platform = detect_platform(url)
+    if kind in ("thumbnail", "cover"):
         try:
             info = get_info(url)
-            thumb = info.get("thumbnail")
-            if not thumb:
-                return "No thumbnail found for this link.", 404
+            # Instagram: yt-dlp thumbnail list, biggest (reel cover) first.
+            candidates = best_thumbnails(info)
+            if not candidates:
+                return "No cover image found for this link.", 404
             # YouTube: try highest quality thumbnail first
             vid = info.get("id")
-            candidates = []
-            if info.get("extractor_key") == "Youtube" and vid:
+            if platform == "YouTube" and vid:
                 candidates = [f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
-                              f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"]
-            candidates.append(thumb)
+                              f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"] + candidates
             data = None
             for c in candidates:
                 try:
@@ -83,14 +129,15 @@ def api_download():
                 except Exception:
                     continue
             if not data:
-                return "Thumbnail download failed.", 502
-            tmp = os.path.join(tempfile.gettempdir(), "thumbnail.jpg")
+                return "Cover image download failed.", 502
+            fname = "reel-cover.jpg" if platform == "Instagram" else "thumbnail.jpg"
+            tmp = os.path.join(tempfile.gettempdir(), fname)
             with open(tmp, "wb") as fh:
                 fh.write(data)
             inline = request.args.get("inline") == "1"
-            return send_file(tmp, as_attachment=not inline, download_name="thumbnail.jpg")
+            return send_file(tmp, as_attachment=not inline, download_name=fname)
         except Exception as e:
-            return clean_error(e), 400
+            return clean_error(e, url), 400
 
     quality = request.args.get("quality", "192")
     if quality not in ("320", "192", "128", "64"):
@@ -102,7 +149,11 @@ def api_download():
                                     "preferredquality": str(quality)}]}
     else:
         height = request.args.get("height", "")
-        if height.isdigit():
+        fid = request.args.get("format_id", "")
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", fid or ""):
+            # Exact format chosen in UI (correct for portrait reels too), plus audio.
+            fmt = f"{fid}+bestaudio/best"
+        elif height.isdigit():
             fmt = (f"bestvideo[height<={height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
                    f"bestvideo[height<={height}]+bestaudio/best[height<={height}]")
         else:
@@ -122,8 +173,11 @@ def api_download():
         else:
             if not os.path.exists(path):
                 path = os.path.splitext(path)[0] + ".mp4"
-            if height.isdigit() and os.path.exists(path):
-                hpath = f"{os.path.splitext(path)[0]} {height}p.mp4"
+            label = request.args.get("label", "")
+            if not label.isdigit():
+                label = height
+            if label.isdigit() and os.path.exists(path):
+                hpath = f"{os.path.splitext(path)[0]} {label}p.mp4"
                 if not os.path.exists(hpath):
                     os.replace(path, hpath)
                 path = hpath
@@ -131,7 +185,7 @@ def api_download():
             return "Download finished but file was not found.", 500
         return send_file(path, as_attachment=True)
     except Exception as e:
-        return clean_error(e), 400
+        return clean_error(e, url), 400
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -157,9 +211,10 @@ button:disabled{opacity:.5}
 .note{margin-top:30px;color:#8a857c;font-size:13px;line-height:1.6}
 </style></head><body><div class="wrap">
 <h1>Social Video <span>Downloader.</span></h1>
-<p class="sub">Paste a YouTube, Instagram, Facebook, X or TikTok link. Download video in your chosen quality (low to high, with audio), audio as MP3 in 320, 192, 128 or 64 kbps, or the thumbnail. Free, unlimited downloads, no ads.</p>
-<div class="row"><input id="url" placeholder="Paste video link here...">
+<p class="sub">Paste a YouTube video or Instagram Reel link (Facebook, X and TikTok also work). The platform is detected automatically. YouTube: video qualities, MP3 audio qualities and thumbnail. Instagram: full reel video, separate MP3 audio and reel cover image. Free, unlimited downloads, no ads.</p>
+<div class="row"><input id="url" placeholder="Paste YouTube or Instagram Reel link here..." oninput="showPlatform()">
 <button id="fetch" onclick="fetchInfo()">Fetch</button></div>
+<div class="meta" id="platform" style="margin-top:12px"></div>
 <div class="err" id="err"></div>
 <div class="card" id="card">
 <img id="thumb" alt="Thumbnail">
@@ -172,9 +227,22 @@ button:disabled{opacity:.5}
 <a class="a" id="dlAudio64" href="#">Audio MP3 64 kbps</a>
 <a class="t" id="dlThumb" href="#">Download Thumbnail</a>
 </div></div>
-<p class="note">Note: Download only your own videos or content you have permission to download. Private and age-restricted videos cannot be downloaded. Large videos take time, please wait after clicking download.</p>
+<p class="note">Note: Download only your own videos or content you have permission to download. Private and age-restricted videos cannot be downloaded. Instagram reels from private accounts, or reels Instagram asks login for, cannot be downloaded. Large videos take time, please wait after clicking download.</p>
 </div><script>
 let current="";
+function detectPlatform(u){
+ try{var h=new URL(u).hostname.toLowerCase();}catch(e){return "";}
+ if(h.endsWith('youtube.com')||h.endsWith('youtu.be'))return 'YouTube';
+ if(h.endsWith('instagram.com'))return 'Instagram';
+ if(h.endsWith('facebook.com')||h.endsWith('fb.watch'))return 'Facebook';
+ if(h.endsWith('x.com')||h.endsWith('twitter.com'))return 'X';
+ if(h.endsWith('tiktok.com'))return 'TikTok';
+ return 'Other';
+}
+function showPlatform(){
+ var u=document.getElementById('url').value.trim(),p=u?detectPlatform(u):'';
+ document.getElementById('platform').textContent=p?('Platform detected: '+p+(p==='Instagram'?' (Reel video + audio + reel cover)':p==='YouTube'?' (video + audio + thumbnail)':'')):'';
+}
 async function fetchInfo(){
  const url=document.getElementById('url').value.trim();
  const err=document.getElementById('err'),card=document.getElementById('card'),btn=document.getElementById('fetch');
@@ -184,16 +252,20 @@ async function fetchInfo(){
   const d=await r.json();
   if(!r.ok)throw new Error(d.error||'Failed');
   current=url;
-  document.getElementById('thumb').src='/api/download?url='+encodeURIComponent(url)+'&kind=thumbnail&inline=1';
+  var platform=d.platform||detectPlatform(url), ig=platform==='Instagram';
+  document.getElementById('platform').textContent='Platform detected: '+platform;
+  document.getElementById('thumb').src='/api/download?url='+encodeURIComponent(url)+'&kind=cover&inline=1';
   document.getElementById('title').textContent=d.title||'Video';
   const mins=d.duration?Math.floor(d.duration/60)+':'+String(d.duration%60).padStart(2,'0'):'';
-  document.getElementById('meta').textContent=[d.uploader,mins,d.qualities&&d.qualities.length?'Up to '+d.qualities[0]+'p':''].filter(Boolean).join('  |  ');
+  var qs=d.qualities||[];
+  document.getElementById('meta').textContent=[platform,d.uploader,mins,qs.length?'Up to '+qs[qs.length-1].label+'p':''].filter(Boolean).join('  |  ');
   const q='?url='+encodeURIComponent(url);
+  var vname=ig?'Reel Video':'Video', aname=ig?'Reel Audio MP3':'Audio MP3';
   var vb=document.getElementById('videoBtns');vb.innerHTML='';
-  var best=document.createElement('a');best.className='v';best.textContent='Video Best Quality';best.href='/api/download'+q+'&kind=video';vb.appendChild(best);
-  (d.qualities||[]).slice().sort(function(a,b){return a-b;}).forEach(function(h){var a=document.createElement('a');a.className='v';a.textContent='Video '+h+'p';a.href='/api/download'+q+'&kind=video&height='+h;vb.appendChild(a);});
-  [320,192,128,64].forEach(function(k){document.getElementById('dlAudio'+k).href='/api/download'+q+'&kind=audio&quality='+k;});
-  document.getElementById('dlThumb').href='/api/download'+q+'&kind=thumbnail';
+  var best=document.createElement('a');best.className='v';best.textContent=vname+' Best Quality';best.href='/api/download'+q+'&kind=video';vb.appendChild(best);
+  qs.forEach(function(item){var a=document.createElement('a');a.className='v';a.textContent=vname+' '+item.label+'p';a.href='/api/download'+q+'&kind=video&label='+item.label+(item.format_id?'&format_id='+encodeURIComponent(item.format_id):'&height='+item.height);vb.appendChild(a);});
+  [320,192,128,64].forEach(function(k){var el=document.getElementById('dlAudio'+k);el.textContent=aname+' '+k+' kbps';el.href='/api/download'+q+'&kind=audio&quality='+k;});
+  var th=document.getElementById('dlThumb');th.textContent='Download '+(d.cover_label||'Thumbnail');th.href='/api/download'+q+'&kind=cover';
   card.style.display='block';
  }catch(e){err.textContent=e.message;err.style.display='block';}
  btn.disabled=false;btn.textContent='Fetch';

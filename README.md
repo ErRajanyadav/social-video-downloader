@@ -1,13 +1,13 @@
 # Social Video Downloader
 
-Paste a social media / YouTube link, then download:
-- Video in best quality (MP4)
-- Audio (MP3)
-- Thumbnail (JPG, highest quality for YouTube)
+Paste a link; the platform is detected automatically (YouTube, Instagram, Facebook, X, TikTok, other) and buttons change accordingly:
+- YouTube: video qualities low to high (MP4, with audio), separate MP3 audio (320/192/128/64 kbps), thumbnail (JPG, highest quality)
+- Instagram Reels: full reel video in available qualities, separate MP3 audio (320/192/128/64 kbps), reel cover image (JPG)
+- Facebook / X / TikTok / other: video, MP3 audio, cover/thumbnail where available
 
 Free of cost, unlimited downloads, no ads, no paywall.
 
-Works for YouTube first, and other platforms yt-dlp supports (Instagram, Facebook, X, TikTok and more). Private and age-restricted videos cannot be downloaded. Platforms can still rate-limit or block some downloads from their side.
+Public Instagram reels work without login in most cases. Reels from private accounts, or reels Instagram asks login for, cannot be downloaded and the app shows a clear message. Private and age-restricted YouTube videos cannot be downloaded. Platforms can still rate-limit or block some downloads from their side.
 
 Download only your own videos or content you have permission to download.
 
@@ -38,5 +38,5 @@ python app.py
 
 - Private video: cannot download.
 - Age-restricted video: needs YouTube sign-in, cannot download here.
-- Instagram/Facebook login-only posts may fail.
+- Instagram reel says login required: that reel/account is not public for anonymous download; try a public reel. Facebook login-only posts may also fail.
 - Update yt-dlp: `venv\Scripts\pip install -U yt-dlp`
