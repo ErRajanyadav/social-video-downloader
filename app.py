@@ -273,7 +273,31 @@ def apply_yt_dlp_common_opts(opts, youtube=False):
     opts.setdefault("fragment_retries", 2)
     opts.setdefault("extractor_retries", 1)
     opts.setdefault("concurrent_fragments", 1)
+    # Downloads land on disk (outtmpl in DOWNLOAD_DIR), never in RAM:
+    # 8 KB copy buffer keeps the footprint flat at any file size.
+    # http_chunk_size is only the Range-request size (streamed to
+    # disk in buffersize pieces, not held in RAM), so keep 1 MB:
+    # smaller chunks mean more requests and more chances for a
+    # truncated read to kill the download.
     opts.setdefault("http_chunk_size", 1048576)
+    opts.setdefault("buffersize", 8192)
+    # Low-memory ffmpeg when a merge/extract is unavoidable (HD
+    # YouTube has no progressive format): one thread in and out, a
+    # small muxing queue, and NO +faststart. yt-dlp's merger appends
+    # "-movflags +faststart" itself, which makes ffmpeg do a second
+    # pass over the whole file to relocate the moov atom - on Render
+    # free that pass, on top of extraction, OOM-killed the instance
+    # during a 360p download. Args here are appended after yt-dlp's,
+    # and a later -movflags wins, so -faststart cancels it (verified:
+    # moov stays at the end, file still plays everywhere).
+    opts.setdefault("postprocessor_args", {
+        "merger+ffmpeg_i": ["-threads", "1"],
+        "merger+ffmpeg_o": ["-threads", "1", "-filter_threads", "1",
+                            "-max_muxing_queue_size", "512",
+                            "-movflags", "-faststart"],
+        "extractaudio+ffmpeg_i": ["-threads", "1"],
+        "extractaudio+ffmpeg_o": ["-threads", "1", "-filter_threads", "1"],
+    })
     if youtube:
         opts.setdefault("sleep_interval_requests", 0.5)
     return opts
@@ -410,22 +434,97 @@ YOUTUBE_ATTEMPTS = [
     {"player_client": ["web_safari"], "impersonate": True},
     {"player_client": ["tv"]},
 ]
-# Via WARP the egress IP is the fix, so PO token/bgutil/deno are off and
-# only 3 light attempts run (default first: full formats when IP passes;
-# mweb without PO token usually returns 360p-only and wastes a JS-engine
-# spawn). Fewer attempts = far less RAM/time before success or fallback.
+# Via WARP the egress IP is the fix, so PO token/bgutil/deno are off.
+# Default first: full formats when the IP passes, so the common case
+# is still ONE attempt. The rest only run when YouTube bot-blocks
+# that client for this video (Raj Sir's FGSx2D_kigk showed the blocked
+# fallback while a song worked on the same WARP IP - blocking is
+# per-video/per-client, not all-or-nothing). Attempts are sequential
+# and each JS-engine spawn is freed before the next, so memory stays
+# flat; only time grows, and only on blocked videos. mweb is last:
+# without a PO token it usually returns 360p-only.
 YOUTUBE_ATTEMPTS_WARP = [
     {"player_client": ["default"]},
     {"player_client": ["android_vr"]},
     {"player_client": ["ios"]},
+    {"player_client": ["tv_embedded"]},
+    {"player_client": ["tv"]},
+    {"player_client": ["web_safari"], "impersonate": True},
+    {"player_client": ["mweb"]},
 ]
+# After a WARP identity rotation (new egress IP) only the strongest
+# clients retry, to bound time/memory on an already-failed request.
+YOUTUBE_ATTEMPTS_WARP_ROTATED = YOUTUBE_ATTEMPTS_WARP[:3]
 
 def _is_retryable_youtube_error(e):
     low = str(e).lower()
     return any(s in low for s in (
         "sign in to confirm", "not a bot", "no video formats",
         "page needs to be reloaded", "drm protected", "403", "429",
-        "requested format is not available"))
+        "requested format is not available",
+        # Transient network truncation mid-download: another client
+        # attempt resumes from the .part file on disk instead of
+        # failing the whole download (seen locally: "93689 bytes
+        # read, 155555 more expected. Giving up after 2 retries").
+        "bytes read", "more expected", "incomplete read",
+        "connection reset", "timed out", "eof occurred"))
+
+def _is_youtube_block_error(e):
+    """Bot-block of this egress IP (worth a WARP identity rotation),
+    as opposed to private/age/DRM videos where a new IP cannot help."""
+    low = str(e).lower()
+    return any(s in low for s in (
+        "sign in to confirm", "not a bot", "confirm you're not a bot",
+        "confirm you’re not a bot", "bot check", "403", "429"))
+
+# WARP identity rotation: at most once per request, and at most once
+# per cooldown window overall, so a run of blocked videos cannot
+# hammer Cloudflare registration (429 risk) or churn wireproxy.
+_WARP_ROTATE_LOCK = threading.Lock()
+_WARP_LAST_ROTATE = {"at": 0.0}
+WARP_ROTATE_COOLDOWN = 180  # seconds
+
+def _rotate_warp_identity():
+    """Restart wireproxy with a fresh free WARP registration (new
+    egress IP) via warp-up.sh. Only when YT_PROXY is the local
+    wireproxy SOCKS5 and the script/binaries exist (Docker/Render);
+    on a laptop this is a no-op. Returns True if the tunnel is back
+    up and verified. Identity files are never read or logged here."""
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    parsed = urlparse(proxy)
+    if (parsed.scheme not in ("socks5", "socks5h")
+            or parsed.hostname not in ("127.0.0.1", "localhost")):
+        return False
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "warp-up.sh")
+    if not os.path.isfile(script) or not shutil.which("wgcf") \
+            or not shutil.which("wireproxy"):
+        log.info("warp rotate skipped: warp-up.sh/wgcf/wireproxy missing")
+        return False
+    with _WARP_ROTATE_LOCK:
+        now = time.time()
+        if now - _WARP_LAST_ROTATE["at"] < WARP_ROTATE_COOLDOWN:
+            log.info("warp rotate skipped: cooldown (%ss left)",
+                     int(WARP_ROTATE_COOLDOWN - (now - _WARP_LAST_ROTATE["at"])))
+            return False
+        _WARP_LAST_ROTATE["at"] = now
+        log.warning("youtube blocked via WARP on all clients; "
+                    "rotating WARP identity once for a fresh egress IP")
+        try:
+            proc = subprocess.run(["sh", script, "rotate"],
+                                  capture_output=True, text=True,
+                                  timeout=90)
+        except Exception as e:
+            log.warning("warp rotate failed to run: %s", e)
+            return False
+        for line in (proc.stdout or "").splitlines():
+            log.info("%s", line)
+        if proc.returncode != 0:
+            log.warning("warp rotate exit=%s; tunnel not verified",
+                        proc.returncode)
+            return False
+    _invalidate_youtube_proxy()
+    return _youtube_proxy() is not None
 
 
 # ---- YouTube fallback via public Invidious instances ----
@@ -941,6 +1040,64 @@ def invidious_info(url):
                        + " | ".join(errors))
 
 
+def _video_format_selector(fid="", height=""):
+    """Format selector that prefers a PROGRESSIVE combined format
+    (video+audio in one file, e.g. YouTube format 18 at 360p) so no
+    ffmpeg merge runs at all - merging was what OOM-killed the Render
+    free instance on a 360p download. The old selector
+    "<fid>+bestaudio" merged even when <fid> already had sound.
+    "best[format_id=X][acodec!=none]" only matches when X really is
+    combined (unknown-codec progressive MP4, e.g. Instagram, also
+    passes); a video-only X falls through to X+bestaudio, preferring
+    m4a audio so the merge is a plain stream copy into MP4.
+    For a chosen height, a combined format is only preferred at
+    exactly that height - never silently downgrade HD to 360p just
+    to avoid merging; HD merges with the low-memory ffmpeg args in
+    apply_yt_dlp_common_opts instead."""
+    if fid:
+        return (f"best[format_id={fid}][acodec!=none][vcodec!=none]/"
+                f"{fid}+bestaudio[ext=m4a]/{fid}+bestaudio/best")
+    if height:
+        return (f"best[height={height}][acodec!=none][vcodec!=none][ext=mp4]/"
+                f"best[height={height}][acodec!=none][vcodec!=none]/"
+                f"bestvideo[height<={height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                f"bestvideo[height<={height}]+bestaudio/best[height<={height}]")
+    return "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+
+def _send_file_chunked(path, download_name=None):
+    """Stream a downloaded file to the client in 64 KB chunks from
+    disk (never loaded into RAM), then delete it. The file is first
+    moved into a private per-request directory so a concurrent
+    same-title download cannot overwrite it mid-stream."""
+    download_name = download_name or os.path.basename(path)
+    tmpdir = tempfile.mkdtemp(prefix="send-", dir=DOWNLOAD_DIR)
+    staged = os.path.join(tmpdir, download_name)
+    try:
+        os.replace(path, staged)
+    except OSError:
+        shutil.copyfile(path, staged)
+        os.remove(path)
+    size = os.path.getsize(staged)
+    ext = os.path.splitext(download_name)[1].lower()
+    mimetype = {".mp4": "video/mp4", ".mp3": "audio/mpeg",
+                ".webm": "video/webm", ".m4a": "audio/mp4"}.get(
+                    ext, "application/octet-stream")
+    def generate():
+        try:
+            with open(staged, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    return Response(generate(), mimetype=mimetype, headers={
+        "Content-Length": str(size),
+        "Content-Disposition":
+            f"attachment; filename*=UTF-8''{quote(download_name)}",
+        "Cache-Control": "no-store"})
+
 def _download_to(url, path):
     # Stream hosts (googlevideo, Invidious proxy) are dual-stack too:
     # same Render Errno 101 risk, so stream over forced IPv4 first.
@@ -970,7 +1127,7 @@ def _download_to(url, path):
     with src, fh:
         while True:
             try:
-                chunk = src.read(1024 * 256)
+                chunk = src.read(65536)
             except http.client.IncompleteRead as e:
                 if e.partial:
                     fh.write(e.partial)
@@ -1013,54 +1170,80 @@ def invidious_download(url, base_opts):
     if not audios:
         raise ValueError("no audio stream in fallback")
     tmpdir = tempfile.mkdtemp(prefix="yt-fallback-")
-    if base_opts.get("postprocessors"):
-        # Audio MP3 at requested quality
-        quality = "192"
-        for pp in base_opts["postprocessors"]:
-            if pp.get("preferredquality"):
-                quality = str(pp["preferredquality"])
-        src = os.path.join(tmpdir, "audio.in")
-        _download_stream(info, audios[0], src)
-        out = os.path.join(DOWNLOAD_DIR, f"{title}.mp3")
-        subprocess.run(["ffmpeg", "-y", "-i", src, "-vn",
-                        "-codec:a", "libmp3lame", "-b:a", f"{quality}k", out],
+    try:
+        if base_opts.get("postprocessors"):
+            # Audio MP3 at requested quality (low-memory ffmpeg)
+            quality = "192"
+            for pp in base_opts["postprocessors"]:
+                if pp.get("preferredquality"):
+                    quality = str(pp["preferredquality"])
+            src = os.path.join(tmpdir, "audio.in")
+            _download_stream(info, audios[0], src)
+            out = os.path.join(DOWNLOAD_DIR, f"{title}.mp3")
+            subprocess.run(["ffmpeg", "-y", "-threads", "1", "-i", src,
+                            "-vn", "-threads", "1", "-filter_threads", "1",
+                            "-codec:a", "libmp3lame", "-b:a", f"{quality}k",
+                            out],
+                           check=True, capture_output=True, timeout=900)
+            return info, out
+        videos = [f for f in formats if f["vcodec"] != "none"]
+        # Recover the UI's chosen format/height from the selector
+        # built by _video_format_selector (older "+bestaudio" form too).
+        fid_match = (re.search(r"format_id=([A-Za-z0-9._-]+)", fmt)
+                     or re.match(r"([A-Za-z0-9._-]+)\+bestaudio", fmt))
+        chosen = None
+        if fid_match:
+            chosen = next((f for f in videos
+                           if f["format_id"] == fid_match.group(1)), None)
+        if chosen is None:
+            height = None
+            m = re.search(r"height<=(\d+)", fmt) or re.search(
+                r"height=(\d+)", fmt)
+            if m:
+                height = int(m.group(1))
+            cands = [f for f in videos
+                     if not height or (f.get("height") or 0) <= height]
+            # Top height first; at that height a progressive combined
+            # format (no merge) beats video-only, then H.264.
+            cands.sort(key=lambda f: (
+                f.get("height") or 0,
+                1 if f["acodec"] != "none" else 0,
+                1 if str(f["vcodec"]).startswith("avc1") else 0,
+                f.get("tbr") or 0), reverse=True)
+            if cands:
+                chosen = cands[0]
+        if chosen is None:
+            raise ValueError("no video stream in fallback")
+        # Video-only pick but a combined format exists at the same
+        # height (e.g. 134 vs progressive 18 at 360p): take the
+        # combined one and skip the ffmpeg merge entirely.
+        if chosen["acodec"] == "none":
+            combined = next(
+                (f for f in videos
+                 if f["acodec"] != "none"
+                 and (f.get("height") or 0) == (chosen.get("height") or 0)),
+                None)
+            if combined is not None:
+                chosen = combined
+        out = os.path.join(DOWNLOAD_DIR, f"{title}.mp4")
+        if chosen["acodec"] != "none":
+            _download_stream(info, chosen, out)
+            return info, out
+        vpath = os.path.join(tmpdir, "video.in")
+        apath = os.path.join(tmpdir, "audio.in")
+        _download_stream(info, chosen, vpath)
+        _download_stream(info, audios[0], apath)
+        # Merge only when unavoidable, low-memory: one thread, small
+        # muxing queue, no +faststart second pass over the file.
+        subprocess.run(["ffmpeg", "-y", "-threads", "1", "-i", vpath,
+                        "-threads", "1", "-i", apath,
+                        "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                        "-threads", "1", "-filter_threads", "1",
+                        "-max_muxing_queue_size", "512", out],
                        check=True, capture_output=True, timeout=900)
         return info, out
-    videos = [f for f in formats if f["vcodec"] != "none"]
-    fid_match = re.match(r"([A-Za-z0-9._-]+)\+bestaudio", fmt)
-    chosen = None
-    if fid_match:
-        chosen = next((f for f in videos
-                       if f["format_id"] == fid_match.group(1)), None)
-    if chosen is None:
-        height = None
-        m = re.search(r"height<=(\d+)", fmt)
-        if m:
-            height = int(m.group(1))
-        cands = [f for f in videos if not height or (f.get("height") or 0) <= height]
-        cands.sort(key=lambda f: (f.get("height") or 0,
-                                  1 if str(f["vcodec"]).startswith("avc1") else 0,
-                                  f.get("tbr") or 0), reverse=True)
-        # Prefer H.264 at the top height for phone playback
-        if cands:
-            top_h = cands[0].get("height") or 0
-            same = [f for f in cands if (f.get("height") or 0) == top_h]
-            chosen = next((f for f in same
-                           if str(f["vcodec"]).startswith("avc1")), cands[0])
-    if chosen is None:
-        raise ValueError("no video stream in fallback")
-    out = os.path.join(DOWNLOAD_DIR, f"{title}.mp4")
-    if chosen["acodec"] != "none":
-        _download_stream(info, chosen, out)
-        return info, out
-    vpath = os.path.join(tmpdir, "video.in")
-    apath = os.path.join(tmpdir, "audio.in")
-    _download_stream(info, chosen, vpath)
-    _download_stream(info, audios[0], apath)
-    subprocess.run(["ffmpeg", "-y", "-i", vpath, "-i", apath,
-                    "-c", "copy", "-movflags", "+faststart", out],
-                   check=True, capture_output=True, timeout=900)
-    return info, out
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def extract_with_fallback(url, base_opts, download=False):
@@ -1094,87 +1277,100 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     if proxy:
         log.info("youtube via proxy %s", _mask_proxy(proxy))
     attempts = YOUTUBE_ATTEMPTS_WARP if proxy else YOUTUBE_ATTEMPTS
-    attempt_index = 0
-    while attempt_index < len(attempts):
-        attempt = attempts[attempt_index]
-        opts = apply_yt_dlp_common_opts(dict(base_opts), youtube=True)
-        opts["proxy"] = proxy or ""
-        # Skip HLS manifests (unused; preview/download use progressive +
-        # DASH) and translated subtitles (hundreds of caption tracks bloat
-        # the info dict). DASH stays: it carries the HD qualities.
-        extractor_args = {"youtube": {
-            "player_client": attempt["player_client"],
-            "skip": ["hls", "translated_subs"],
-        }}
-        # PO token/bgutil only when NOT on WARP (or explicitly forced):
-        # the Node sidecar + token fetch cost RAM/time and WARP's egress
-        # IP is the actual fix. BGUTIL_ENABLED=1 forces it on.
-        pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
-        if pot_url and (not proxy
-                        or os.environ.get("BGUTIL_ENABLED") == "1"):
-            extractor_args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
-        opts["extractor_args"] = extractor_args
-        if attempt.get("impersonate"):
-            try:
-                from yt_dlp.networking.impersonate import ImpersonateTarget
-                opts["impersonate"] = ImpersonateTarget(client="chrome")
-            except Exception:
-                attempt_index += 1
-                continue
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=download)
-                filename = ydl.prepare_filename(info) if download else None
-            # Quality gate: mweb/android_vr without a working PO token
-            # often succeed with only format 18 (360p combined). Serving
-            # that immediately would hide full qualities another client
-            # can get, so keep it as a last resort and keep trying.
-            if not download:
-                heights = [f.get("height") or 0 for f in info.get("formats") or []
-                           if f.get("vcodec") not in (None, "none")]
-                # ==360 only: format-18-only result. A genuinely low-res
-                # video (max <360, e.g. 240p old uploads) is accepted at
-                # once instead of burning every client + fallback race.
-                if heights and max(heights) == 360 and attempt_index < len(attempts) - 1:
-                    if poor_info is None:
-                        poor_info = info
-                    log.info("youtube client=%s only %sp, trying next client",
-                             attempt["player_client"], max(heights))
+    rotated = False
+    while True:
+        attempt_index = 0
+        while attempt_index < len(attempts):
+            attempt = attempts[attempt_index]
+            opts = apply_yt_dlp_common_opts(dict(base_opts), youtube=True)
+            opts["proxy"] = proxy or ""
+            # Skip HLS manifests (unused; preview/download use progressive +
+            # DASH) and translated subtitles (hundreds of caption tracks bloat
+            # the info dict). DASH stays: it carries the HD qualities.
+            extractor_args = {"youtube": {
+                "player_client": attempt["player_client"],
+                "skip": ["hls", "translated_subs"],
+            }}
+            # PO token/bgutil only when NOT on WARP (or explicitly forced):
+            # the Node sidecar + token fetch cost RAM/time and WARP's egress
+            # IP is the actual fix. BGUTIL_ENABLED=1 forces it on.
+            pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
+            if pot_url and (not proxy
+                            or os.environ.get("BGUTIL_ENABLED") == "1"):
+                extractor_args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
+            opts["extractor_args"] = extractor_args
+            if attempt.get("impersonate"):
+                try:
+                    from yt_dlp.networking.impersonate import ImpersonateTarget
+                    opts["impersonate"] = ImpersonateTarget(client="chrome")
+                except Exception:
                     attempt_index += 1
                     continue
-            log.info("youtube yt-dlp OK client=%s download=%s via=%s",
-                     attempt["player_client"], download,
-                     _mask_proxy(proxy) if proxy else "direct")
-            return info, filename
-        except Exception as e:
-            if proxy and _is_proxy_error(e):
-                # WARP/wireproxy tunnel is down: drop the proxy and retry
-                # the same player client direct instead of failing.
-                log.warning("youtube proxy %s failed (%s); falling back "
-                            "to direct connection",
-                            _mask_proxy(proxy), str(e)[:220])
-                _invalidate_youtube_proxy()
-                proxy = None
-                continue
-            last_error = e
-            log.warning("youtube yt-dlp FAIL client=%s via=%s err=%s",
-                        attempt["player_client"],
-                        _mask_proxy(proxy) if proxy else "direct",
-                        str(e)[:220])
-            if not _is_retryable_youtube_error(e):
-                raise
-            # After the strongest clients fail with a bot block, try the
-            # Invidious fallback ONCE (previously it was retried after every
-            # remaining client, multiplying timeouts and hiding the cause).
-            if attempt_index >= 1 and not invidious_tried:
-                invidious_tried = True
-                try:
-                    if download:
-                        return invidious_download(url, base_opts)
-                    return invidious_info(url), None
-                except Exception as inv_e:
-                    log.warning("invidious fallback failed: %s", inv_e)
-            attempt_index += 1
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=download)
+                    filename = ydl.prepare_filename(info) if download else None
+                # Quality gate: mweb/android_vr without a working PO token
+                # often succeed with only format 18 (360p combined). Serving
+                # that immediately would hide full qualities another client
+                # can get, so keep it as a last resort and keep trying.
+                if not download:
+                    heights = [f.get("height") or 0 for f in info.get("formats") or []
+                               if f.get("vcodec") not in (None, "none")]
+                    # ==360 only: format-18-only result. A genuinely low-res
+                    # video (max <360, e.g. 240p old uploads) is accepted at
+                    # once instead of burning every client + fallback race.
+                    if heights and max(heights) == 360 and attempt_index < len(attempts) - 1:
+                        if poor_info is None:
+                            poor_info = info
+                        log.info("youtube client=%s only %sp, trying next client",
+                                 attempt["player_client"], max(heights))
+                        attempt_index += 1
+                        continue
+                log.info("youtube yt-dlp OK client=%s download=%s via=%s",
+                         attempt["player_client"], download,
+                         _mask_proxy(proxy) if proxy else "direct")
+                return info, filename
+            except Exception as e:
+                if proxy and _is_proxy_error(e):
+                    # WARP/wireproxy tunnel is down: drop the proxy and retry
+                    # the same player client direct instead of failing.
+                    log.warning("youtube proxy %s failed (%s); falling back "
+                                "to direct connection",
+                                _mask_proxy(proxy), str(e)[:220])
+                    _invalidate_youtube_proxy()
+                    proxy = None
+                    continue
+                last_error = e
+                log.warning("youtube yt-dlp FAIL client=%s via=%s err=%s",
+                            attempt["player_client"],
+                            _mask_proxy(proxy) if proxy else "direct",
+                            str(e)[:220])
+                if not _is_retryable_youtube_error(e):
+                    raise
+                # After the strongest clients fail with a bot block, try the
+                # Invidious fallback ONCE (previously it was retried after every
+                # remaining client, multiplying timeouts and hiding the cause).
+                if attempt_index >= 1 and not invidious_tried:
+                    invidious_tried = True
+                    try:
+                        if download:
+                            return invidious_download(url, base_opts)
+                        return invidious_info(url), None
+                    except Exception as inv_e:
+                        log.warning("invidious fallback failed: %s", inv_e)
+                attempt_index += 1
+        # All clients bot-blocked via WARP: rotate the WARP identity
+        # ONCE (fresh registration = new egress IP) and retry the
+        # strongest clients. Sequential + cooldown-guarded, so RAM
+        # stays flat. Direct (no proxy) never rotates.
+        if (proxy and not rotated and last_error is not None
+                and _is_youtube_block_error(last_error)
+                and _rotate_warp_identity()):
+            rotated = True
+            attempts = YOUTUBE_ATTEMPTS_WARP_ROTATED
+            continue
+        break
     if not invidious_tried:
         try:
             if download:
@@ -1514,11 +1710,23 @@ def api_info():
             h = int(m.group(1))
         w = f.get("width") or h
         label = min(w, h)
+        # Prefer a progressive combined format at this size (e.g.
+        # YouTube 18 over video-only 134 at 360p): downloading it
+        # needs no ffmpeg merge, which is what OOM-killed the free
+        # instance. Then H.264 (plays everywhere), then bitrate.
+        combined_rank = (2 if f.get("acodec") not in (None, "none")
+                         else 1 if f.get("acodec") is None else 0)
+        score = (combined_rank,
+                 1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
+                 f.get("tbr") or 0)
         cur = by_size.get((w, h))
-        if cur is None or str(f.get("vcodec", "")).startswith("avc1"):
+        if cur is None or score > cur["_score"]:
             by_size[(w, h)] = {"label": label, "width": w, "height": h,
-                                "format_id": f.get("format_id"), "ext": f.get("ext")}
+                                "format_id": f.get("format_id"),
+                                "ext": f.get("ext"), "_score": score}
     qualities = sorted(by_size.values(), key=lambda q: q["label"])
+    for q in qualities:
+        q.pop("_score", None)
     # Preview stream: direct playable URL WITH SOUND. Never pick a known
     # video-only format (acodec == "none"): Instagram/YouTube DASH video
     # formats are silent, which is exactly the bug Raj Sir reported
@@ -1627,15 +1835,18 @@ def api_preview():
               reverse=True)
     auds.sort(key=lambda f: (1 if str(f.get("acodec", "")).startswith("mp4a") else 0,
                              f.get("abr") or f.get("tbr") or 0), reverse=True)
-    cmd = ["ffmpeg", "-v", "error", "-i", vids[0]["url"], "-i", auds[0]["url"],
+    cmd = ["ffmpeg", "-v", "error", "-threads", "1", "-i", vids[0]["url"],
+           "-threads", "1", "-i", auds[0]["url"],
            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+           "-threads", "1", "-filter_threads", "1",
+           "-max_muxing_queue_size", "512",
            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
            "-f", "mp4", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     def generate():
         try:
             while True:
-                chunk = proc.stdout.read(65536)
+                chunk = proc.stdout.read(32768)
                 if not chunk:
                     break
                 yield chunk
@@ -1768,39 +1979,44 @@ def api_download():
     else:
         height = request.args.get("height", "")
         fid = request.args.get("format_id", "")
-        if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", fid or ""):
-            # Exact format chosen in UI (correct for portrait reels too), plus audio.
-            fmt = f"{fid}+bestaudio/best"
-        elif height.isdigit():
-            fmt = (f"bestvideo[height<={height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
-                   f"bestvideo[height<={height}]+bestaudio/best[height<={height}]")
-        else:
-            fmt = "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", fid or ""):
+            fid = ""
+        if not height.isdigit():
+            height = ""
+        # Progressive combined format first (no ffmpeg merge = no
+        # OOM on Render free); merge only when the chosen quality
+        # has no combined format. See _video_format_selector.
+        fmt = _video_format_selector(fid, height)
         opts = {"format": fmt, "merge_output_format": "mp4",
                 "outtmpl": out, "quiet": True, "no_warnings": True}
-    opts.update({"retries": 2, "fragment_retries": 2})
+    # More retries for the actual file transfer (memory-neutral:
+    # yt-dlp resumes from the .part file on disk).
+    opts.update({"retries": 5, "fragment_retries": 5})
     try:
         info, path = extract_with_fallback(url, opts, download=True)
+        # Display name only; the file itself is staged into a private
+        # directory and streamed in chunks by _send_file_chunked, so
+        # no same-title rename collisions and nothing loads into RAM.
         if kind == "audio":
             base = os.path.splitext(path)[0]
-            qpath = f"{base} {quality}kbps.mp3"
-            if os.path.exists(base + ".mp3") and not os.path.exists(qpath):
-                os.replace(base + ".mp3", qpath)
-            path = qpath
+            if not os.path.exists(path) and os.path.exists(base + ".mp3"):
+                path = base + ".mp3"
+            display_name = f"{os.path.basename(base)} {quality}kbps.mp3"
         else:
             if not os.path.exists(path):
                 path = os.path.splitext(path)[0] + ".mp4"
             label = request.args.get("label", "")
             if not label.isdigit():
                 label = height
-            if label.isdigit() and os.path.exists(path):
-                hpath = f"{os.path.splitext(path)[0]} {label}p.mp4"
-                if not os.path.exists(hpath):
-                    os.replace(path, hpath)
-                path = hpath
+            display_name = os.path.basename(path)
+            if label.isdigit():
+                display_name = (f"{os.path.splitext(display_name)[0]} "
+                                f"{label}p.mp4")
         if not os.path.exists(path):
             return _json_error("Download finished but file was not found.", 500)
-        return send_file(path, as_attachment=True)
+        log.info("download ready kind=%s file=%s bytes=%s",
+                 kind, display_name, os.path.getsize(path))
+        return _send_file_chunked(path, display_name)
     except BusyError as e:
         return _json_error(str(e), 503, platform)
     except Exception as e:

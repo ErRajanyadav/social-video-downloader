@@ -170,15 +170,25 @@ yt-dlp YouTube extraction/download through a free Cloudflare WARP tunnel:
 - Dockerfile installs pinned, SHA-256-verified binaries: wgcf v2.3.1
   (github.com/ViRb3/wgcf) and wireproxy v1.1.3
   (github.com/windtf/wireproxy), amd64 and arm64.
-- start.sh registers a free WARP identity (`wgcf register --accept-tos`),
-  generates the WireGuard profile, pins the endpoint to an IPv4 address
-  (Render has no IPv6 route), and runs wireproxy, a userspace WireGuard
-  client (no TUN device or root needed), as SOCKS5 on 127.0.0.1:1080.
-  It then verifies the tunnel with Cloudflare's trace endpoint
-  (`warp=on`) and logs the result. Identity files stay in a private
-  directory with 600 permissions and are never logged or committed; on
-  Render's ephemeral filesystem a fresh identity is registered on each
-  deploy/restart.
+- warp-up.sh (called by start.sh) registers a free WARP identity
+  (`wgcf register --accept-tos`), generates the WireGuard profile, pins
+  the endpoint to an IPv4 address (Render has no IPv6 route), and runs
+  wireproxy, a userspace WireGuard client (no TUN device or root
+  needed), as SOCKS5 on 127.0.0.1:1080. It then verifies the tunnel
+  with Cloudflare's trace endpoint (`warp=on`) and logs the result.
+  Identity files stay in a private directory with 600 permissions and
+  are never logged or committed; on Render's ephemeral filesystem a
+  fresh identity is registered on each deploy/restart.
+- Blocking is per-video/per-client: one video can show the blocked
+  fallback while another works on the same WARP IP. So via WARP the
+  app tries more player clients in order (default, android_vr, ios,
+  tv_embedded, tv, web_safari with impersonation, mweb) - sequential,
+  extra clients only run when earlier ones are bot-blocked. If every
+  client is still bot-blocked, it rotates the WARP identity ONCE
+  (`sh warp-up.sh rotate`: kill wireproxy, delete the registration,
+  register fresh for a new egress IP, restart, verify `warp=on`) and
+  retries the strongest 3 clients. Rotation is cooldown-guarded
+  (once per 3 minutes) so Cloudflare registration is never hammered.
 - app.py reads `YT_PROXY` (Docker default `socks5://127.0.0.1:1080`,
   PySocks provides yt-dlp SOCKS support) and applies it to YouTube
   yt-dlp attempts only. Instagram, Pinterest and all other platforms
@@ -207,9 +217,10 @@ extraction via WARP, returning an HTML 502. Footprint reduced:
   app.py also only sends the PO-token extractor arg in that case.
 - One JS runtime only: Node from the Docker image (`yt-dlp[deno]`
   extra dropped; Deno remains a laptop fallback if already installed).
-- YouTube via WARP: only 3 player-client attempts (default, android_vr,
-  ios); direct mode trimmed to 5. A genuinely low-res video (max <360p)
-  is accepted immediately instead of burning every client.
+- YouTube via WARP: default client first (one attempt in the common
+  case); more clients + one WARP identity rotation only when blocked
+  (see WARP section). A genuinely low-res video (max <360p) is
+  accepted immediately instead of burning every client.
 - Lighter yt-dlp opts: no comments, no sidecar files, no playlist
   expansion, skip HLS + translated subtitles (DASH kept for HD),
   socket timeout 15s, fewer retries, 1 concurrent fragment, no runtime
@@ -219,3 +230,30 @@ extraction via WARP, returning an HTML 502. Footprint reduced:
 - All `/api/*` errors are JSON (never HTML), and the page tolerates a
   non-JSON response (e.g. Render HTML 502 while restarting) with a
   clear "wait a minute" message.
+
+## Video download OOM fix (15 Dec 2026, later)
+
+Fetch/audio/transcript/thumbnail passed via WARP, but a 360p video
+download restarted the instance: the old selector `<format_id>+bestaudio`
+forced an ffmpeg merge even when the chosen format already had sound,
+and yt-dlp's merger adds `-movflags +faststart`, a second pass over
+the whole file. Fixed, memory stays flat at any file size:
+
+- Progressive combined format preferred at the chosen quality
+  (YouTube format 18 at 360p; the quality list itself now prefers a
+  combined format over video-only at the same size), so no merge runs
+  at all. A combined format is only preferred at exactly the chosen
+  height - HD is never silently downgraded to 360p to avoid merging.
+- Merge only when unavoidable (HD): ffmpeg `-threads 1` in/out,
+  `-filter_threads 1`, `-max_muxing_queue_size 512`, and
+  `-movflags -faststart` cancelling yt-dlp's `+faststart` pass
+  (verified: moov stays at the end, file plays everywhere). Same
+  low-memory args for MP3 extraction, preview remux and the
+  Invidious fallback merge.
+- Downloads land on disk (8 KB copy buffer; 1 MB Range requests,
+  streamed to disk, not held in RAM) and are streamed to the browser
+  in 64 KB chunks from
+  a private per-request directory, then deleted. Nothing loads the
+  file into RAM.
+- Transient network truncation mid-download now retries (another
+  client resumes from the `.part` file; 5 transfer retries).

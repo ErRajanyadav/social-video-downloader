@@ -55,8 +55,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && node --version \
     && python -c "import socks; print('PySocks:', socks.__version__)"
-COPY app.py README.md start.sh ./
-RUN mkdir -p downloads && chmod +x start.sh
+COPY app.py README.md start.sh warp-up.sh ./
+RUN mkdir -p downloads && chmod +x start.sh warp-up.sh
 ENV BGUTIL_POT_URL=http://127.0.0.1:4416
 # YouTube yt-dlp traffic goes through the WARP SOCKS5 proxy started by
 # start.sh; app.py checks reachability and falls back to direct if the
