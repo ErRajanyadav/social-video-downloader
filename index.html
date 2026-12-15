@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Social Video Downloader - Free Video, Audio, Thumbnail and Transcript</title>
+<meta name="description" content="Download public videos, audio, thumbnails and transcripts from YouTube, Instagram, TikTok, X, Pinterest and more.">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#f6f7fb;color:#111827}
+.wrap{max-width:980px;margin:0 auto;padding:28px 18px 56px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.logo{font-weight:900;font-size:22px}.logo span{color:#6d28d9}
+.pill{font-size:13px;font-weight:700;padding:7px 12px;border-radius:999px;background:#e5e7eb;color:#374151}
+.pill.ok{background:#dcfce7;color:#166534}.pill.bad{background:#fee2e2;color:#991b1b}
+h1{font-size:clamp(32px,6vw,56px);line-height:1.05;margin:44px 0 12px;text-align:center}
+h1 span{background:linear-gradient(90deg,#6d28d9,#db2777,#f59e0b);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{text-align:center;color:#4b5563;font-size:18px;margin:0 auto 26px;max-width:760px}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:18px;padding:20px;box-shadow:0 10px 30px rgba(17,24,39,.06)}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+input{flex:1 1 420px;padding:16px;border:2px solid #e5e7eb;border-radius:12px;font-size:16px}
+input:focus{outline:none;border-color:#7c3aed}
+button{padding:16px 24px;border:0;border-radius:12px;background:#6d28d9;color:#fff;font-weight:800;font-size:16px;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}
+.chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:18px 0}
+.chip{background:#ede9fe;color:#5b21b6;font-weight:700;font-size:13px;padding:6px 11px;border-radius:999px}
+#msg{display:none;margin-top:16px;padding:13px 15px;border-radius:12px;font-weight:600;white-space:pre-wrap}
+#msg.err{display:block;background:#fee2e2;color:#991b1b}#msg.info{display:block;background:#dbeafe;color:#1e40af}
+#result{display:none;margin-top:22px}
+#result h2{margin:0 0 6px;font-size:24px}.meta{color:#6b7280;margin-bottom:14px}
+video,img.cover{width:100%;max-height:520px;background:#000;border-radius:14px;object-fit:contain}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin-top:14px}
+a.dl{display:block;text-align:center;text-decoration:none;padding:13px 10px;border-radius:12px;background:#111827;color:#fff;font-weight:800}
+a.dl.alt{background:#ede9fe;color:#5b21b6}
+h3{margin:22px 0 4px}.note{color:#6b7280;font-size:14px;text-align:center;margin-top:26px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="top"><div class="logo">Social<span>Downloader</span></div><div id="status" class="pill">Checking backend...</div></div>
+<h1>Download Videos from <span>Any Platform</span></h1>
+<p class="sub">Paste a public link from YouTube, Instagram, TikTok, X, Pinterest, Facebook, Reddit and more. Get video, MP3 audio, thumbnail and transcript.</p>
+<div class="card">
+<form id="form" class="row">
+<input id="url" type="text" placeholder="Paste video link here..." autocomplete="off">
+<button id="go" type="submit">Download</button>
+</form>
+<div class="chips"><span class="chip">YouTube</span><span class="chip">Instagram</span><span class="chip">TikTok</span><span class="chip">X / Twitter</span><span class="chip">Pinterest</span><span class="chip">Facebook</span><span class="chip">Reddit</span><span class="chip">Vimeo</span></div>
+<div id="msg"></div>
+<div id="result">
+<h2 id="title"></h2><div class="meta" id="meta"></div>
+<div id="media"></div>
+<h3>Video</h3><div class="grid" id="videos"></div>
+<h3>Audio (MP3)</h3><div class="grid" id="audios"></div>
+<h3>More</h3><div class="grid" id="more"></div>
+</div>
+</div>
+<p class="note">Frontend hosted on GitHub Pages. API backend on Render: https://social-video-downloader-88o0.onrender.com<br>Only download content you own or have permission to use. Respect copyright and each platform's terms.</p>
+</div>
+<script>
+var API_BASE = 'https://social-video-downloader-88o0.onrender.com';
+var statusEl = document.getElementById('status');
+var msg = document.getElementById('msg');
+function showMsg(text, cls){ msg.textContent = text; msg.className = cls; }
+function abs(u){ if(!u) return ''; return u.indexOf('http') === 0 ? u : API_BASE + u; }
+function dlLink(label, href, alt){ var a = document.createElement('a'); a.className = 'dl' + (alt ? ' alt' : ''); a.textContent = label; a.href = href; return a; }
+fetch(API_BASE + '/api/health').then(function(r){ return r.json(); }).then(function(d){
+statusEl.textContent = d && d.ok ? 'Backend online' : 'Backend responded';
+statusEl.className = 'pill ok';
+}).catch(function(e){
+statusEl.textContent = 'Backend unreachable / CORS blocked';
+statusEl.className = 'pill bad';
+});
+document.getElementById('form').addEventListener('submit', function(ev){
+ev.preventDefault();
+var url = document.getElementById('url').value.trim();
+var btn = document.getElementById('go');
+if(!url){ showMsg('Please paste a video link first.', 'err'); return; }
+btn.disabled = true; btn.textContent = 'Fetching...';
+showMsg('Contacting backend on Render. The first request can take up to a minute if the service is waking up...', 'info');
+document.getElementById('result').style.display = 'none';
+fetch(API_BASE + '/api/info', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({url:url})})
+.then(function(r){ return r.json().then(function(d){ return {ok:r.ok, status:r.status, d:d}; }); })
+.then(function(res){
+var d = res.d || {};
+if(!res.ok || d.error){ showMsg(d.error || ('Backend error (HTTP ' + res.status + ')'), 'err'); return; }
+msg.className = ''; msg.textContent = '';
+document.getElementById('title').textContent = d.title || 'Media found';
+var bits = [];
+if(d.platform) bits.push(d.platform);
+if(d.uploader || d.channel) bits.push(d.uploader || d.channel);
+if(d.duration) bits.push(typeof d.duration === 'number' ? Math.floor(d.duration/60) + ':' + ('0' + Math.floor(d.duration%60)).slice(-2) : d.duration);
+document.getElementById('meta').textContent = bits.join(' | ');
+var q = '?url=' + encodeURIComponent(url);
+var media = document.getElementById('media'); media.innerHTML = '';
+var isPhoto = d.is_photo || d.media_type === 'photo';
+if(d.preview_url && !isPhoto){
+var v = document.createElement('video'); v.controls = true; v.playsInline = true; v.preload = 'metadata';
+v.src = abs(d.preview_url);
+v.poster = API_BASE + '/api/download' + q + '&kind=cover&inline=1';
+media.appendChild(v);
+} else if(d.thumbnail || (d.thumbnails && d.thumbnails.length)){
+var img = document.createElement('img'); img.className = 'cover'; img.alt = d.title || 'Thumbnail';
+img.src = d.thumbnail || d.thumbnails[0];
+media.appendChild(img);
+}
+var videos = document.getElementById('videos'); videos.innerHTML = '';
+if(isPhoto){ videos.appendChild(dlLink('Download Photo', API_BASE + '/api/download' + q + '&kind=photo')); }
+else {
+videos.appendChild(dlLink('Best Quality', API_BASE + '/api/download' + q + '&kind=video'));
+var qs = d.qualities || [];
+qs.slice().reverse().forEach(function(item){
+if(typeof item === 'string'){ videos.appendChild(dlLink(item, API_BASE + '/api/download' + q + '&kind=video&label=' + encodeURIComponent(item))); return; }
+var href = API_BASE + '/api/download' + q + '&kind=video&label=' + encodeURIComponent(item.label || item.height || '');
+href += item.format_id ? '&format_id=' + encodeURIComponent(item.format_id) : '&height=' + encodeURIComponent(item.height || '');
+videos.appendChild(dlLink((item.label || item.height) + 'p', href));
+});
+}
+var audios = document.getElementById('audios'); audios.innerHTML = '';
+[320,192,128,64].forEach(function(k){ audios.appendChild(dlLink('MP3 ' + k + ' kbps', API_BASE + '/api/download' + q + '&kind=audio&quality=' + k, true)); });
+var more = document.getElementById('more'); more.innerHTML = '';
+more.appendChild(dlLink('Download ' + (d.cover_label || 'Thumbnail'), API_BASE + '/api/download' + q + '&kind=cover', true));
+more.appendChild(dlLink('Transcript (TXT)', API_BASE + '/api/download' + q + '&kind=transcript&format=txt', true));
+more.appendChild(dlLink('Transcript (SRT)', API_BASE + '/api/download' + q + '&kind=transcript&format=srt', true));
+document.getElementById('result').style.display = 'block';
+})
+.catch(function(e){
+showMsg('Could not reach the Render backend from this page. This is usually a CORS block or the backend waking up. Please wait a few seconds and try again. Details: ' + e.message, 'err');
+})
+.then(function(){ btn.disabled = false; btn.textContent = 'Download'; });
+});
+</script>
+</body>
+</html>
