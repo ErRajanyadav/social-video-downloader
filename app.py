@@ -554,14 +554,22 @@ def api_info():
             by_size[(w, h)] = {"label": label, "width": w, "height": h,
                                 "format_id": f.get("format_id"), "ext": f.get("ext")}
     qualities = sorted(by_size.values(), key=lambda q: q["label"])
-    # Preview stream: direct playable URL, prefer combined mp4 (video+audio)
-    # up to 720p so it loads fast on phone; combined audio+video preferred
-    # so preview plays WITH sound when user presses play.
+    # Preview stream: direct playable URL WITH SOUND. Never pick a known
+    # video-only format (acodec == "none"): Instagram/YouTube DASH video
+    # formats are silent, which is exactly the bug Raj Sir reported
+    # (reel preview playing with no voice). Instagram's progressive MP4
+    # formats (vcodec/acodec unknown, format_id 1/2/3) are combined
+    # H.264 + AAC, verified with ffprobe, so unknown-codec progressive
+    # MP4 is allowed and preferred over any video-only stream. If no
+    # combined candidate exists, preview_url stays None and the UI
+    # falls back to the cover image instead of a silent preview.
     preview_url, preview_label = None, None
     cands = []
     for f in info.get("formats") or []:
         if f.get("vcodec") == "none" or not f.get("url"):
             continue
+        if f.get("acodec") == "none":
+            continue  # video-only DASH stream: no sound, never preview
         if f.get("vcodec") is None and f.get("ext") not in ("mp4", "webm", "mov"):
             continue
         if str(f.get("protocol", "")).startswith(("m3u8", "http_dash")):
@@ -570,7 +578,10 @@ def api_info():
         if not h:
             m = re.search(r"mp4-(\d+)p", f.get("url") or "")
             h = int(m.group(1)) if m else 0
-        score = (1 if f.get("acodec") not in (None, "none") else 0,
+        # Known combined (audio codec named) first, then unknown-codec
+        # progressive (Instagram combined MP4), then quality near 480p.
+        audio_rank = 2 if f.get("acodec") not in (None, "none") else 1
+        score = (audio_rank,
                  1 if f.get("ext") == "mp4" else 0,
                  1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
                  -abs(min(h, 720) - 480) if h else -999)
@@ -585,6 +596,25 @@ def api_info():
             m = re.search(r"mp4-(\d+)p", pf.get("url") or "")
             if m:
                 preview_label = f"{m.group(1)}p preview"
+    else:
+        # No combined stream (typical YouTube: separate video-only and
+        # audio-only formats). Preview via our merge endpoint, which
+        # remuxes video+audio with ffmpeg, so preview still has sound.
+        vids = [f for f in info.get("formats") or []
+                if f.get("vcodec") not in (None, "none")
+                and f.get("acodec") == "none" and f.get("url")
+                and not str(f.get("protocol", "")).startswith(("m3u8", "http_dash"))]
+        auds = [f for f in info.get("formats") or []
+                if f.get("vcodec") == "none"
+                and f.get("acodec") not in (None, "none") and f.get("url")]
+        if vids and auds:
+            vids.sort(key=lambda f: (1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
+                                     -abs(min(f.get("height") or 480, 720) - 480)),
+                      reverse=True)
+            preview_url = "/api/preview?url=" + quote(url, safe="")
+            vh = vids[0].get("height")
+            if vh:
+                preview_label = f"{min(vids[0].get('width') or vh, vh)}p preview"
     thumbs = best_thumbnails(info)
     thumb = thumbs[0] if thumbs else None
     if is_youtube(platform) and info.get("id"):
@@ -597,6 +627,52 @@ def api_info():
         preview_url=preview_url, preview_label=preview_label,
         **transcript_meta(info),
     )
+
+@app.route("/api/preview")
+def api_preview():
+    """Preview WITH SOUND when only separate video/audio streams exist
+    (YouTube). Remuxes best ~480p video + best audio via ffmpeg and
+    streams fragmented MP4 to the browser player."""
+    url = request.args.get("url", "").strip()
+    if not url.startswith("http"):
+        return "Paste a valid video link first.", 400
+    try:
+        info = get_info(url)
+    except Exception as e:
+        return clean_error(e, url), 400
+    formats = info.get("formats") or []
+    vids = [f for f in formats if f.get("vcodec") not in (None, "none")
+            and f.get("acodec") == "none" and f.get("url")
+            and not str(f.get("protocol", "")).startswith(("m3u8", "http_dash"))]
+    auds = [f for f in formats if f.get("vcodec") == "none"
+            and f.get("acodec") not in (None, "none") and f.get("url")
+            and not str(f.get("protocol", "")).startswith(("m3u8", "http_dash"))]
+    if not vids or not auds:
+        return "Preview with sound is not available for this video.", 404
+    vids.sort(key=lambda f: (1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
+                             -abs(min(f.get("height") or 480, 720) - 480)),
+              reverse=True)
+    auds.sort(key=lambda f: (1 if str(f.get("acodec", "")).startswith("mp4a") else 0,
+                             f.get("abr") or f.get("tbr") or 0), reverse=True)
+    cmd = ["ffmpeg", "-v", "error", "-i", vids[0]["url"], "-i", auds[0]["url"],
+           "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+           "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+           "-f", "mp4", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    def generate():
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return Response(generate(), mimetype="video/mp4",
+                    headers={"Cache-Control": "no-store"})
 
 @app.route("/api/download")
 def api_download():

@@ -6,7 +6,7 @@ Paste a link; the platform is detected automatically (YouTube, YouTube Shorts, I
 - TikTok / X (Twitter) / LinkedIn / Facebook / other: video qualities, MP3 audio, cover/thumbnail where available. Public LinkedIn videos work in many cases; login-only LinkedIn videos cannot be downloaded.
 - MX Player: detected, but MX Player videos are usually DRM-protected or login-only and cannot be downloaded; the app shows a clear message.
 
-After Fetch, a playable preview (reel/video player with cover poster) shows before download; if the stream is blocked, the cover/thumbnail image shows instead.
+After Fetch, a playable preview WITH SOUND (reel/video player with cover poster) shows before download. Video-only streams are never used for preview: Instagram uses its combined progressive MP4, and YouTube (separate video/audio streams) previews through a server endpoint that merges video+audio with ffmpeg. If no sound preview is possible, the cover/thumbnail image shows instead.
 
 Transcript: under the Transcript section, Download Transcript TXT (plain text) or Download Transcript SRT (with timestamps). Uses the video's subtitles or automatic captions where available (YouTube primarily; other platforms if they provide captions). Language preference: English first, then Hindi, then any available language; manual subtitles are preferred over auto captions within the same language. If a video has no captions, the app shows "No transcript or captions are available for this video" and the transcript buttons are disabled.
 
