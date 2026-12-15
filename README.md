@@ -369,3 +369,46 @@ Honest limit unchanged: WARP egress is a Cloudflare IP, not a home
 IP; YouTube may block a fresh identity too. Rotation gives another
 chance, not a guarantee. Live verification still needed after
 deploy: fetch, video download, audio, thumbnail, transcript.
+
+## False "not available" download fix (16 Dec 2026)
+
+Fetch, thumbnail and transcript passed but video/audio download
+failed with a false "not available". Root causes: a client-specific
+"Video not available" / "Requested format is not available" error
+was NOT retryable, so the download aborted on the first player
+client (and the error message falsely said the video was removed);
+the client that won the fetch was not remembered, so download
+started again from a possibly blocked client; and a format_id
+picked at fetch time could be stale in the download extraction's
+format list.
+
+Fixes, all in app.py:
+
+- "not available" / "unavailable" / format errors / 403 / 429 are
+  now retryable and count as a block: every other player client is
+  tried, then the WARP identity rotates once and the strongest
+  clients retry. Private/age-restricted still fail fast. Error
+  text no longer claims the video was removed for format errors.
+- The winning fetch client is cached (`_yt_client`) and tried
+  first on download.
+- On any download error, layered recovery (`_download_recovery`):
+  1. cached format URL direct stream through the same WARP tunnel
+     (signed googlevideo URLs are egress-IP bound; Range request,
+     streamed to disk, combined format preferred, low-memory
+     ffmpeg merge/MP3 only when needed; stale format_id falls
+     back to chosen height/best);
+  2. fresh info extraction (other clients, WARP rotation on
+     block), then direct stream from the fresh format URLs;
+  3. relaxed-selector download extraction (stale format_id
+     dropped, height/best only, winning client first);
+  4. one more fresh extraction + direct stream in case layer 3
+     rotated the WARP identity (new IP needs newly signed URLs).
+
+Mock-tested: retryable/block classification, preferred-client
+ordering, stale-format picker, cached direct combined/audio/merge,
+WARP stream bytes, client retry, rotation retry, all four recovery
+layers, and the /api/download endpoint end to end. Live
+verification still needed after deploy: fetch, then video and
+audio download, thumbnail, transcript. Honest limit unchanged:
+WARP is a Cloudflare IP, not a home IP; rotation is another
+chance, not a guarantee.

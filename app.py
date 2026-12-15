@@ -435,9 +435,20 @@ def clean_error(e, url=""):
                 "YouTube link cannot be fetched here at the moment. Please try again "
                 "after some time. Instagram, TikTok, LinkedIn and other platforms "
                 "still work, and YouTube links work in the laptop version.")
-    if is_youtube(detect_platform(url)) and "no video formats" in low:
-        return ("YouTube did not return any downloadable format for this link from "
-                "this server. Please try again after some time, or try another link.")
+    if is_youtube(detect_platform(url)) and any(s in low for s in (
+            "no video formats", "requested format is not available",
+            "format is not available", "no downloadable format")):
+        # Client/format-specific failure, NOT proof the video is gone:
+        # fetch often succeeds on another player client while the
+        # download extraction hits this. Never tell the user the
+        # video was removed for a format error.
+        return ("YouTube did not return a downloadable format for this link "
+                "from this server right now. Please try again in a minute, "
+                "or try another quality.")
+    if is_youtube(detect_platform(url)) and any(s in low for s in (
+            "not available", "unavailable")):
+        return ("YouTube returned 'not available' for this link from this "
+                "server right now. Please try again in a minute.")
     if detect_platform(url) == "Instagram" and any(s in low for s in (
             "login", "log in", "cookies", "checkpoint", "empty media response",
             "rate-limit", "rate limit", "429", "403", "not available for anonymous")):
@@ -501,10 +512,24 @@ YOUTUBE_ATTEMPTS_WARP_ROTATED = YOUTUBE_ATTEMPTS_WARP[:3]
 
 def _is_retryable_youtube_error(e):
     low = str(e).lower()
+    # Genuinely terminal states: another client/IP cannot help.
+    if any(s in low for s in ("private video", "age-restricted",
+                              "age restricted", "confirm your age")):
+        return False
     return any(s in low for s in (
         "sign in to confirm", "not a bot", "no video formats",
         "page needs to be reloaded", "drm protected", "403", "429",
-        "requested format is not available",
+        "requested format is not available", "format is not available",
+        # False "not available": one player client (often the first
+        # download client) says the video/format is unavailable while
+        # fetch just succeeded on another client. This used to abort
+        # the download on the FIRST client with a false "removed"
+        # message; now every other client gets its chance, then
+        # WARP rotation, then cached-format direct stream.
+        "not available", "unavailable", "forbidden",
+        "unable to download video data", "unable to download webpage",
+        "urlopen error", "remote end closed", "connection aborted",
+        "server disconnected", "read timed out",
         # Transient network truncation mid-download: another client
         # attempt resumes from the .part file on disk instead of
         # failing the whole download (seen locally: "93689 bytes
@@ -516,9 +541,14 @@ def _is_youtube_block_error(e):
     """Bot-block of this egress IP (worth a WARP identity rotation),
     as opposed to private/age/DRM videos where a new IP cannot help."""
     low = str(e).lower()
+    if any(s in low for s in ("private video", "age-restricted",
+                              "age restricted", "confirm your age")):
+        return False
     return any(s in low for s in (
         "sign in to confirm", "not a bot", "confirm you're not a bot",
-        "confirm you’re not a bot", "bot check", "403", "429"))
+        "confirm you’re not a bot", "bot check", "403", "429",
+        "not available", "unavailable", "no video formats",
+        "requested format is not available", "forbidden"))
 
 # WARP identity rotation: at most once per request, and at most once
 # per cooldown window overall, so a run of blocked videos cannot
@@ -1460,6 +1490,233 @@ def invidious_download(url, base_opts):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# ---- Cached-format direct stream (download recovery) ----
+# Fetch/thumbnail/transcript pass but video/audio download fails with
+# a false "not available": the download re-extracts from scratch and
+# can hit a different (blocked) player client, or the format_id the
+# UI picked no longer exists in that client's format list. Fetch
+# already cached real format URLs though, so on download error we
+# stream those directly. googlevideo URLs are bound to the egress IP
+# that extracted them, so the stream goes through the same WARP
+# tunnel first (direct only as fallback), never loaded into RAM.
+def _download_to_via_warp(url, path, timeout=60, headers=None):
+    """Stream url to path through the WARP SOCKS5 proxy. Raises on
+    proxy down / HTTP >= 400 / too-small body; partial file removed
+    by the caller."""
+    proxy = _youtube_proxy(wait_seconds=10)
+    if not proxy or urlparse(proxy).scheme not in ("socks5", "socks5h"):
+        raise RuntimeError("WARP proxy not reachable for direct stream")
+    from urllib.parse import urljoin
+    current = url
+    for _hop in range(5):
+        parsed = urlparse(current)
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        req_path = parsed.path or "/"
+        if parsed.query:
+            req_path += "?" + parsed.query
+        sock = _socks5_connect(proxy, host, port, timeout)
+        if parsed.scheme == "https":
+            sock = _tls_context().wrap_socket(sock, server_hostname=host)
+        sock.settimeout(timeout)
+        conn_cls = (http.client.HTTPSConnection
+                    if parsed.scheme == "https"
+                    else http.client.HTTPConnection)
+        conn = conn_cls(host, port, timeout=timeout)
+        conn.sock = sock
+        try:
+            hdrs = {"User-Agent": BROWSER_HEADERS["User-Agent"],
+                    "Accept-Encoding": "identity",
+                    "Connection": "close", "Host": parsed.netloc,
+                    # googlevideo expects a Range request; a plain
+                    # GET can 403 even for a fresh signed URL.
+                    "Range": "bytes=0-"}
+            for k, v in (headers or {}).items():
+                if k.lower() not in ("host", "range", "accept-encoding"):
+                    hdrs[k] = v
+            conn.request("GET", req_path, headers=hdrs)
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308) \
+                    and resp.getheader("Location"):
+                resp.read()
+                current = urljoin(current, resp.getheader("Location"))
+                continue
+            if resp.status >= 400:
+                resp.read()
+                raise RuntimeError(
+                    f"HTTP {resp.status} via WARP from {host}")
+            with open(path, "wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            if os.path.getsize(path) < 1000:
+                raise ValueError("downloaded stream too small")
+            log.info("cached stream via WARP host=%s bytes=%s",
+                     host, os.path.getsize(path))
+            return
+        finally:
+            conn.close()
+    raise RuntimeError("too many redirects via WARP")
+
+def _download_cached_stream(fmt, path):
+    """One cached format URL to disk: WARP first (IP-bound signed
+    URLs), direct IPv4/urllib as fallback."""
+    url = fmt.get("url") or ""
+    if not url.startswith("http"):
+        raise ValueError("cached format has no stream URL")
+    headers = fmt.get("http_headers") or {}
+    try:
+        _download_to_via_warp(url, path, headers=headers)
+        return
+    except Exception as e:
+        log.warning("cached stream via WARP failed (%s); direct next",
+                    str(e)[:200])
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    _download_to(url, path)
+
+def _pick_cached_formats(info, kind, fid="", height=""):
+    """(video_fmt, audio_fmt) from cached info formats.
+
+    Stale format_id (not in this format list) falls back to the
+    chosen height, then to best available: a missing fid must never
+    turn into a false 'not available'. Combined progressive formats
+    win at a height (no ffmpeg merge); audio-only + video-only pairs
+    are returned for the low-memory merge."""
+    formats = [f for f in (info or {}).get("formats") or []
+               if f.get("url")
+               and not str(f.get("protocol", "")).startswith(
+                   ("m3u8", "http_dash"))]
+    if not formats:
+        raise ValueError("no cached formats")
+    def _tbr(f):
+        try:
+            return float(f.get("tbr") or f.get("abr") or f.get("vbr") or 0)
+        except (TypeError, ValueError):
+            return 0
+    audios = [f for f in formats
+              if f.get("vcodec") == "none"
+              and f.get("acodec") not in (None, "none")]
+    audios.sort(key=lambda f: (
+        1 if str(f.get("acodec", "")).startswith("mp4a") else 0,
+        _tbr(f)), reverse=True)
+    best_audio = audios[0] if audios else None
+    videos = [f for f in formats if f.get("vcodec") != "none"
+              and not (f.get("vcodec") is None
+                       and (f.get("ext") or "").lower() in
+                       ("m4a", "opus", "mp3", "aac", "ogg"))]
+    def _combined(f):
+        return (f.get("acodec") not in (None, "none")
+                or (f.get("acodec") is None
+                    and (f.get("ext") or "").lower()
+                    in ("mp4", "webm", "mov")))
+    if kind == "audio":
+        if best_audio:
+            return None, best_audio
+        combined = [f for f in videos if _combined(f)]
+        if combined:
+            combined.sort(key=_tbr, reverse=True)
+            return None, combined[0]
+        raise ValueError("no cached audio format")
+    if not videos:
+        raise ValueError("no cached video format")
+    chosen = None
+    if fid:
+        chosen = next((f for f in videos
+                       if str(f.get("format_id")) == str(fid)), None)
+        if chosen is None:
+            log.warning("cached format_id=%s stale/missing; "
+                        "falling back to height/best", fid)
+    if chosen is None:
+        want = int(height) if str(height).isdigit() else None
+        def _label(f):
+            w, h = _format_dimensions(f)
+            return min(w, h) if w and h else 0
+        def _score(f):
+            return (1 if _combined(f) else 0,
+                    1 if (f.get("ext") or "").lower() == "mp4" else 0,
+                    1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
+                    _tbr(f))
+        if want:
+            exact = [f for f in videos if _label(f) == want]
+            pool = exact or [f for f in videos if 0 < _label(f) <= want] \
+                or videos
+            if exact:
+                chosen = max(pool, key=_score)
+            else:
+                top = max(_label(f) for f in pool)
+                chosen = max([f for f in pool if _label(f) == top],
+                             key=_score)
+        else:
+            top = max(_label(f) for f in videos)
+            chosen = max([f for f in videos if _label(f) == top],
+                         key=_score)
+    if _combined(chosen):
+        return chosen, None
+    if best_audio is None:
+        raise ValueError("cached video format has no audio pair")
+    return chosen, best_audio
+
+def _cached_direct_download(info, kind, quality="192", fid="",
+                            height=""):
+    """Download from cached format URLs. Returns (info, path).
+    Queued on the same 1-wide semaphore as extraction so a merge
+    never runs beside a yt-dlp JS engine on the free instance."""
+    if not info or info.get("_blocked_fallback") \
+            or not info.get("formats"):
+        raise ValueError("no cached formats for direct stream")
+    if not _EXTRACT_SEMAPHORE.acquire(timeout=60):
+        raise BusyError("Server is busy with another download right now. "
+                        "Please try again in a minute.")
+    tmpdir = tempfile.mkdtemp(prefix="cached-dl-")
+    out = None
+    try:
+        video_fmt, audio_fmt = _pick_cached_formats(
+            info, kind, fid=fid, height=height)
+        title = re.sub(r"[\\/:*?\"<>|]+", " ",
+                       info.get("title") or "video")
+        title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
+        if kind == "audio":
+            src = os.path.join(tmpdir, "audio.in")
+            _download_cached_stream(audio_fmt, src)
+            out = os.path.join(DOWNLOAD_DIR, f"{title}.mp3")
+            subprocess.run(
+                ["ffmpeg", "-y", "-threads", "1", "-i", src, "-vn",
+                 "-threads", "1", "-filter_threads", "1",
+                 "-codec:a", "libmp3lame", "-b:a", f"{quality}k", out],
+                check=True, capture_output=True, timeout=900)
+            return info, out
+        out = os.path.join(DOWNLOAD_DIR, f"{title}.mp4")
+        if audio_fmt is None:
+            _download_cached_stream(video_fmt, out)
+            return info, out
+        vpath = os.path.join(tmpdir, "video.in")
+        apath = os.path.join(tmpdir, "audio.in")
+        _download_cached_stream(video_fmt, vpath)
+        _download_cached_stream(audio_fmt, apath)
+        subprocess.run(
+            ["ffmpeg", "-y", "-threads", "1", "-i", vpath,
+             "-threads", "1", "-i", apath, "-map", "0:v:0",
+             "-map", "1:a:0", "-c", "copy", "-threads", "1",
+             "-filter_threads", "1", "-max_muxing_queue_size", "512",
+             out],
+            check=True, capture_output=True, timeout=900)
+        return info, out
+    except BaseException:
+        if out:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        _EXTRACT_SEMAPHORE.release()
+
 # ---- Speed: staggered parallel player-client race (info fetch only) ----
 # Sequential clients meant a slow/blocked first client burned its full
 # timeout before the next even started. Now the strongest client starts
@@ -1501,6 +1758,12 @@ def _youtube_attempt(url, base_opts, attempt, proxy, download):
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=download)
         filename = ydl.prepare_filename(info) if download else None
+    if isinstance(info, dict):
+        # Remember WHICH client worked: fetch may win on android_vr
+        # while download starting again from default hits a false
+        # "not available". The cached client is tried first on
+        # download (see preferred_client below).
+        info["_yt_client"] = list(attempt["player_client"])
     return info, filename
 
 def _race_youtube_clients(url, base_opts, attempts, proxy):
@@ -1582,17 +1845,35 @@ def _race_youtube_clients(url, base_opts, attempts, proxy):
             "non_retryable": None, "tried": 2}
 
 
-def extract_with_fallback(url, base_opts, download=False):
+def extract_with_fallback(url, base_opts, download=False,
+                          preferred_client=None):
     """Queued extract: ONE job at a time (free-tier RAM), queue up to 60s."""
     if not _EXTRACT_SEMAPHORE.acquire(timeout=60):
         raise BusyError("Server is busy with another download right now. "
                         "Please try again in a minute.")
     try:
-        return _extract_with_fallback_inner(url, base_opts, download=download)
+        return _extract_with_fallback_inner(
+            url, base_opts, download=download,
+            preferred_client=preferred_client)
     finally:
         _EXTRACT_SEMAPHORE.release()
 
-def _extract_with_fallback_inner(url, base_opts, download=False):
+def _order_attempts(attempts, preferred_client):
+    """Winning fetch client first, rest in their usual order."""
+    if not preferred_client:
+        return list(attempts)
+    pref = list(preferred_client)
+    first = [a for a in attempts if a["player_client"] == pref]
+    rest = [a for a in attempts if a["player_client"] != pref]
+    if not first:
+        attempt = {"player_client": pref}
+        if pref == ["web_safari"]:
+            attempt["impersonate"] = True
+        first = [attempt]
+    return first + rest
+
+def _extract_with_fallback_inner(url, base_opts, download=False,
+                                 preferred_client=None):
     """extract_info with YouTube player-client fallback; other platforms once."""
     if not is_youtube(detect_platform(url)):
         opts = apply_yt_dlp_common_opts(dict(base_opts))
@@ -1614,7 +1895,9 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     proxy = _youtube_proxy(wait_seconds=12)
     if proxy:
         log.info("youtube via proxy %s", _mask_proxy(proxy))
-    attempts = YOUTUBE_ATTEMPTS_WARP if proxy else YOUTUBE_ATTEMPTS
+    attempts = _order_attempts(
+        YOUTUBE_ATTEMPTS_WARP if proxy else YOUTUBE_ATTEMPTS,
+        preferred_client)
     rotated = False
     had_proxy = bool(proxy)
     saw_block = False  # any bot-block this request (download too)
@@ -1636,7 +1919,7 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
                             _mask_proxy(proxy))
                 _invalidate_youtube_proxy()
                 proxy = None
-                attempts = YOUTUBE_ATTEMPTS
+                attempts = _order_attempts(YOUTUBE_ATTEMPTS, preferred_client)
                 continue
             if race["non_retryable"] is not None:
                 raise race["non_retryable"]
@@ -1683,7 +1966,7 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
                                 _mask_proxy(proxy), str(e)[:220])
                     _invalidate_youtube_proxy()
                     proxy = None
-                    attempts = YOUTUBE_ATTEMPTS
+                    attempts = _order_attempts(YOUTUBE_ATTEMPTS, preferred_client)
                     attempt_index = 0
                     continue
                 last_error = e
@@ -1704,7 +1987,8 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
                 and _rotate_warp_identity()):
             rotated = True
             proxy = _youtube_proxy(wait_seconds=10)
-            attempts = YOUTUBE_ATTEMPTS_WARP_ROTATED
+            attempts = _order_attempts(YOUTUBE_ATTEMPTS_WARP_ROTATED,
+                                       preferred_client)
             log.info("youtube retrying after WARP rotation download=%s",
                      download)
             continue
@@ -1793,13 +2077,14 @@ def _slim_info(info):
     fmt_keys = ("format_id", "ext", "url", "width", "height", "vcodec",
                 "acodec", "protocol", "tbr", "abr", "filesize",
                 "filesize_approx", "resolution", "format_note",
-                "qualityLabel", "fps", "vbr")
+                "qualityLabel", "fps", "vbr", "http_headers")
     return {
         "id": info.get("id"), "title": info.get("title"),
         "uploader": info.get("uploader"), "channel": info.get("channel"),
         "duration": _duration_seconds(info),
         "duration_string": info.get("duration_string"),
         "_blocked_fallback": bool(info.get("_blocked_fallback")),
+        "_yt_client": info.get("_yt_client"),
         "thumbnail": info.get("thumbnail"),
         "thumbnails": [{"url": t["url"], "width": t.get("width"),
                         "height": t.get("height")}
@@ -1983,6 +2268,88 @@ def _extract_info(url):
         info = info["entries"][0]
     info_cache_put(url, info)
     return info
+
+def _download_recovery(url, opts, kind, quality, fid, height,
+                       first_error):
+    """Download failed (false 'not available' / stale format_id /
+    blocked client) although fetch worked. Layered recovery, each
+    layer only on failure of the previous one:
+    1. Cached format URL direct stream (same WARP egress IP that
+       extracted it, so the signed googlevideo URL still matches).
+    2. Fresh info extraction (other player clients, WARP rotation
+       on block inside extract_with_fallback), then direct stream
+       from the FRESH format URLs.
+    3. Relaxed-selector download extraction: stale format_id
+       dropped, height/best only, winning client first, rotation
+       on block.
+    4. One more fresh info + direct stream, in case layer 3 rotated
+       the WARP identity (new egress IP needs newly signed URLs).
+    Raises the last error if every layer fails."""
+    last_error = first_error
+    log.warning("download recovery start kind=%s first_err=%s",
+                kind, str(first_error)[:220])
+    cached = info_cache_get(url)
+    if cached and cached.get("formats") \
+            and not cached.get("_blocked_fallback"):
+        try:
+            result = _cached_direct_download(
+                cached, kind, quality=quality, fid=fid, height=height)
+            log.info("download recovery OK via cached format URL")
+            return result
+        except BusyError:
+            raise
+        except Exception as e:
+            last_error = e
+            log.warning("download recovery cached stream failed: %s",
+                        str(e)[:220])
+    fresh = None
+    try:
+        fresh = get_info(url, use_cache=False)
+        if fresh and fresh.get("formats"):
+            result = _cached_direct_download(
+                fresh, kind, quality=quality, fid=fid, height=height)
+            log.info("download recovery OK via fresh extraction "
+                     "client=%s + direct stream",
+                     fresh.get("_yt_client"))
+            return result
+    except BusyError:
+        raise
+    except Exception as e:
+        last_error = e
+        log.warning("download recovery fresh extraction/direct "
+                    "failed: %s", str(e)[:220])
+    relaxed = dict(opts)
+    if kind != "audio":
+        # Drop the possibly-stale format_id entirely.
+        relaxed["format"] = _video_format_selector("", height)
+    preferred = (fresh or cached or {}).get("_yt_client")
+    try:
+        result = extract_with_fallback(
+            url, relaxed, download=True, preferred_client=preferred)
+        log.info("download recovery OK via relaxed selector "
+                 "preferred_client=%s", preferred)
+        return result
+    except BusyError:
+        raise
+    except Exception as e:
+        last_error = e
+        log.warning("download recovery relaxed download failed: %s",
+                    str(e)[:220])
+    try:
+        fresh = get_info(url, use_cache=False)
+        if fresh and fresh.get("formats"):
+            result = _cached_direct_download(
+                fresh, kind, quality=quality, fid=fid, height=height)
+            log.info("download recovery OK via post-rotation fresh "
+                     "extraction + direct stream")
+            return result
+    except BusyError:
+        raise
+    except Exception as e:
+        last_error = e
+        log.warning("download recovery final fresh/direct failed: %s",
+                    str(e)[:220])
+    raise last_error
 
 
 
@@ -2727,6 +3094,7 @@ def api_download():
     if quality not in ("320", "192", "128", "64"):
         quality = "192"
     out = os.path.join(DOWNLOAD_DIR, "%(title).80s.%(ext)s")
+    fid = height = ""
     if kind == "audio":
         opts = {"format": "bestaudio/best", "outtmpl": out, "quiet": True, "no_warnings": True,
                 "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
@@ -2738,6 +3106,11 @@ def api_download():
             fid = ""
         if not height.isdigit():
             height = ""
+        if not height and request.args.get("label", "").isdigit():
+            # UI quality buttons send label+format_id; keep the
+            # height so recovery can fall back to it if the
+            # format_id went stale between fetch and download.
+            height = request.args.get("label", "")
         # Progressive combined format first (no ffmpeg merge = no
         # OOM on Render free); merge only when the chosen quality
         # has no combined format. See _video_format_selector.
@@ -2747,8 +3120,23 @@ def api_download():
     # More retries for the actual file transfer (memory-neutral:
     # yt-dlp resumes from the .part file on disk).
     opts.update({"retries": 5, "fragment_retries": 5})
+    # Client that won the fetch goes first on download; starting
+    # again from a blocked client is what produced the false
+    # "not available" while fetch/thumbnail/transcript passed.
+    cached_info = info_cache_get(url)
+    preferred_client = (cached_info or {}).get("_yt_client")
     try:
-        info, path = extract_with_fallback(url, opts, download=True)
+        try:
+            info, path = extract_with_fallback(
+                url, opts, download=True,
+                preferred_client=preferred_client)
+        except BusyError:
+            raise
+        except Exception as first_error:
+            # Fresh extraction other clients / WARP rotation /
+            # cached format URL direct stream (see _download_recovery).
+            info, path = _download_recovery(
+                url, opts, kind, quality, fid, height, first_error)
         # Display name only; the file itself is staged into a private
         # directory and streamed in chunks by _send_file_chunked, so
         # no same-title rename collisions and nothing loads into RAM.
