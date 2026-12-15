@@ -183,7 +183,8 @@ def api_info():
                                 "format_id": f.get("format_id"), "ext": f.get("ext")}
     qualities = sorted(by_size.values(), key=lambda q: q["label"])
     # Preview stream: direct playable URL, prefer combined mp4 (video+audio)
-    # up to 720p so it loads fast on phone; video-only is fine (muted preview).
+    # up to 720p so it loads fast on phone; combined audio+video preferred
+    # so preview plays WITH sound when user presses play.
     preview_url, preview_label = None, None
     cands = []
     for f in info.get("formats") or []:
@@ -351,7 +352,7 @@ button:hover{filter:brightness(1.06)}button:disabled{opacity:.55;cursor:wait}
 <div class="err" id="err"></div>
 <div class="card" id="card">
 <div class="prevlabel" id="prevlabel">Preview</div>
-<video id="preview" controls muted playsinline preload="auto"></video>
+<video id="preview" controls playsinline preload="metadata"></video>
 <img id="thumb" alt="Video Thumbnail">
 <h2 id="title"></h2><div class="meta" id="meta"></div>
 <div class="group"><h3 id="videoGroupTitle">Video Quality</h3>
@@ -401,7 +402,7 @@ async function fetchInfo(){
   vid.pause();vid.removeAttribute('src');vid.style.display='none';vid.poster=cover;
   document.getElementById('prevlabel').textContent=(ig?'Reel Preview':'Video Preview')+(d.preview_label?' · '+d.preview_label.replace(' preview',''):'');
   if(d.preview_url){
-    vid.src=d.preview_url;vid.style.display='block';img.style.display='none';
+    vid.muted=false;vid.volume=1;vid.src=d.preview_url;vid.style.display='block';img.style.display='none';
     vid.onerror=function(){vid.style.display='none';img.style.display='block';};
   }
   document.getElementById('title').textContent=d.title||'Video';
