@@ -8,6 +8,8 @@ Paste a link; the platform is detected automatically (YouTube, YouTube Shorts, I
 
 After Fetch, a playable preview (reel/video player with cover poster) shows before download; if the stream is blocked, the cover/thumbnail image shows instead.
 
+Transcript: under the Transcript section, Download Transcript TXT (plain text) or Download Transcript SRT (with timestamps). Uses the video's subtitles or automatic captions where available (YouTube primarily; other platforms if they provide captions). Language preference: English first, then Hindi, then any available language; manual subtitles are preferred over auto captions within the same language. If a video has no captions, the app shows "No transcript or captions are available for this video" and the transcript buttons are disabled.
+
 Free of cost, unlimited downloads, no ads, no paywall.
 
 Public Instagram reels work without login in most cases. Reels from private accounts, or reels Instagram asks login for, cannot be downloaded and the app shows a clear message. Private and age-restricted YouTube videos cannot be downloaded. Platforms can still rate-limit or block some downloads from their side. YouTube sometimes bot-blocks datacenter server IPs; the app automatically tries several YouTube player clients (default, tv_embedded, tv, android, ios, web_safari, mweb, android_vr) without any account or cookies, and shows a clear message if YouTube still blocks the server.
@@ -23,7 +25,7 @@ Download only your own videos or content you have permission to download.
 3. Unzip this folder anywhere, for example Desktop.
 4. Double-click `run.bat`. First time it installs Flask and yt-dlp automatically (needs internet, 1-2 minutes).
 5. Open browser: http://127.0.0.1:5000
-6. Paste video link, click Fetch Video, then choose a quality under Video Quality / Audio Quality, or download the thumbnail/cover.
+6. Paste video link, click Fetch Video, then choose a quality under Video Quality / Audio Quality, download the thumbnail/cover, or download the transcript (TXT/SRT) if captions are available.
 7. To stop: close the black window, or press Ctrl+C in it.
 
 Downloaded files also stay in the `downloads` folder inside this project.
@@ -43,3 +45,19 @@ python app.py
 - Age-restricted video: needs YouTube sign-in, cannot download here.
 - Instagram reel says login required: that reel/account is not public for anonymous download; try a public reel. Facebook login-only posts may also fail.
 - Update yt-dlp: `venv\Scripts\pip install -U yt-dlp`
+
+## YouTube fallback (live server)
+
+YouTube sometimes bot-blocks datacenter IPs (for example the free Render
+server) even though the same link works on a laptop. When yt-dlp gets that
+bot check, the app automatically falls back to a public Invidious instance
+API (default https://yt.chocolatemoo53.com, the official-list instance with
+its API open; override with the INVIDIOUS_INSTANCES environment variable,
+comma-separated) to fetch video info, streams and captions, then downloads
+and merges with ffmpeg as usual. No cookies or account are used.
+
+Limits: this is best-effort. Public instances can rate-limit, go offline, or
+be blocked by YouTube themselves, in which case YouTube may still fail on the
+live server while working in the laptop version. Cobalt public APIs require
+auth/Turnstile and Piped public APIs were mostly down or bot-blocked when
+tested on 15 Dec 2026, so they are not used.

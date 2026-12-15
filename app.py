@@ -1,5 +1,5 @@
-import os, re, tempfile, urllib.request
-from urllib.parse import urlparse
+import html, json, os, re, ssl, subprocess, tempfile, urllib.request
+from urllib.parse import quote, urlparse
 from flask import Flask, request, jsonify, send_file, Response
 import yt_dlp
 
@@ -41,6 +41,151 @@ def best_thumbnails(info):
     if info.get("thumbnail") and info["thumbnail"] not in urls:
         urls.insert(0, info["thumbnail"])
     return urls
+
+# ---- Transcript (subtitles / automatic captions) ----
+def _lang_rank(lang):
+    lang = (lang or "").lower()
+    if lang == "en" or lang.startswith("en-"):
+        return 0
+    if lang == "hi" or lang.startswith("hi-"):
+        return 1
+    return 2
+
+def pick_caption_track(info):
+    """Best caption track: English, then Hindi, then any; manual before auto."""
+    candidates = []
+    for source_order, (key, label) in enumerate(
+            (("subtitles", "Subtitles"), ("automatic_captions", "Auto captions"))):
+        for lang, formats in (info.get(key) or {}).items():
+            usable = [f for f in (formats or []) if f.get("url")]
+            if not usable:
+                continue
+            ext_rank = {"json3": 0, "vtt": 1, "srt": 2, "srv3": 3, "ttml": 4}
+            usable.sort(key=lambda f: ext_rank.get((f.get("ext") or "").lower(), 9))
+            exact = 0 if (lang or "").lower() in ("en", "hi") else 1
+            candidates.append(((_lang_rank(lang), source_order, exact, lang or ""),
+                               {"language": lang, "source": label,
+                                "format": usable[0]}))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c[0])
+    return candidates[0][1]
+
+def transcript_meta(info):
+    track = pick_caption_track(info)
+    if not track:
+        return {"transcript_available": False, "transcript_language": None,
+                "transcript_source": None}
+    return {"transcript_available": True,
+            "transcript_language": track["language"],
+            "transcript_source": track["source"]}
+
+def _fetch_text(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+            return r.read().decode("utf-8", "replace")
+
+def _clean_cue_text(text):
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+def _parse_timestamp(value):
+    value = value.strip().replace(",", ".")
+    parts = value.split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        return float(value)
+    except ValueError:
+        return 0.0
+
+def parse_captions(raw, ext):
+    """Return [(start_seconds, end_seconds, text), ...] from caption data."""
+    cues = []
+    ext = (ext or "").lower()
+    if ext == "json3" or raw.lstrip().startswith("{"):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {}
+        for event in data.get("events") or []:
+            text = _clean_cue_text("".join(
+                seg.get("utf8", "") for seg in event.get("segs") or []))
+            if not text:
+                continue
+            start = (event.get("tStartMs") or 0) / 1000.0
+            dur = (event.get("dDurationMs") or 2000) / 1000.0
+            cues.append((start, start + max(dur, 0.5), text))
+        return cues
+    if ext in ("vtt", "srt") or "-->" in raw:
+        blocks = re.split(r"\n\s*\n", raw.replace("\r\n", "\n"))
+        for block in blocks:
+            m = re.search(r"(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*"
+                          r"(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})", block)
+            if not m:
+                continue
+            lines = [ln for ln in block.split("\n")
+                     if "-->" not in ln and not ln.strip().isdigit()
+                     and ln.strip() and not ln.startswith(("WEBVTT", "Kind:", "Language:"))]
+            text = _clean_cue_text(" ".join(lines))
+            if text:
+                cues.append((_parse_timestamp(m.group(1)),
+                             _parse_timestamp(m.group(2)), text))
+        return cues
+    # srv3 / ttml / srv1 XML-ish captions
+    for m in re.finditer(r"<(?:p|text)\b([^>]*)>(.*?)</(?:p|text)>", raw, re.S):
+        attrs, body = m.group(1), m.group(2)
+        def _attr(name):
+            mm = re.search(name + r'="([^"]+)"', attrs)
+            return mm.group(1) if mm else None
+        start_raw = _attr("t") or _attr("start") or _attr("begin") or "0"
+        dur_raw = _attr("d") or _attr("dur") or "2000"
+        try:
+            start = float(start_raw)
+            if start > 10000 or _attr("t"):  # srv3 uses milliseconds
+                start /= 1000.0
+            dur = float(dur_raw)
+            if dur > 100 or _attr("d"):
+                dur /= 1000.0
+        except ValueError:
+            start, dur = 0.0, 2.0
+        text = _clean_cue_text(body)
+        if text:
+            cues.append((start, start + max(dur, 0.5), text))
+    return cues
+
+def transcript_txt(cues):
+    lines = []
+    for _, _, text in cues:
+        if lines and (text == lines[-1] or text in lines[-1]):
+            continue
+        lines.append(text)
+    body = " ".join(lines)
+    body = re.sub(r"([.?!।])\s+", r"\1\n", body)
+    return body.strip() + "\n"
+
+def _srt_time(seconds):
+    ms = int(round(max(seconds, 0) * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+def transcript_srt(cues):
+    out = []
+    for i, (start, end, text) in enumerate(cues, 1):
+        if end <= start:
+            end = start + 2
+        out.append(f"{i}\n{_srt_time(start)} --> {_srt_time(end)}\n{text}\n")
+    return "\n".join(out)
 
 app = Flask(__name__)
 DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
@@ -111,6 +256,216 @@ def _is_retryable_youtube_error(e):
         "sign in to confirm", "not a bot", "no video formats",
         "page needs to be reloaded", "drm protected", "403", "429"))
 
+
+# ---- YouTube fallback via public Invidious instances ----
+# Tested 2026-12-15 from sandbox: Cobalt public API needs JWT/Turnstile or
+# returns error.api.youtube.login; Piped public APIs mostly down or bot-blocked
+# (pipedapi.ducks.party returned SignInConfirmNotBotException). The Invidious
+# instance yt.chocolatemoo53.com (only official-list instance with API open)
+# returned full adaptive formats for rxnW4NN1w4U and jNQXAC9IVRw, and its
+# googlevideo stream URLs downloaded (HTTP 206) from a different IP, so they
+# are not strictly IP-bound. This is a best-effort fallback only: public
+# instances can rate-limit or disappear. Override with INVIDIOUS_INSTANCES
+# env (comma-separated). No cookies, no account, no DRM bypass.
+DEFAULT_INVIDIOUS = ["https://yt.chocolatemoo53.com"]
+
+def youtube_video_id(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("youtu.be"):
+        return parsed.path.strip("/").split("/")[0] or None
+    m = re.search(r"/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{6,})", parsed.path or "")
+    if m:
+        return m.group(1)
+    from urllib.parse import parse_qs
+    v = parse_qs(parsed.query).get("v") or []
+    return v[0] if v else None
+
+def _http_get_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+
+def _invidious_instances():
+    env = os.environ.get("INVIDIOUS_INSTANCES", "").strip()
+    if env:
+        return [x.strip().rstrip("/") for x in env.split(",") if x.strip()]
+    instances = list(DEFAULT_INVIDIOUS)
+    try:
+        data = _http_get_json(
+            "https://api.invidious.io/instances.json?sort_by=health", timeout=8)
+        for _name, meta in data:
+            if meta.get("type") == "https" and meta.get("api") and meta.get("uri"):
+                uri = meta["uri"].rstrip("/")
+                if uri not in instances:
+                    instances.append(uri)
+    except Exception:
+        pass
+    return instances
+
+def _parse_invidious_format(f):
+    typ = f.get("type") or ""
+    mime = typ.split(";")[0].strip()
+    codecs = ""
+    m = re.search(r'codecs="([^"]+)"', typ)
+    if m:
+        codecs = m.group(1)
+    is_video = mime.startswith("video/")
+    is_audio = mime.startswith("audio/")
+    width = height = None
+    size = f.get("size") or ""
+    m = re.fullmatch(r"(\d+)x(\d+)", size)
+    if m:
+        width, height = int(m.group(1)), int(m.group(2))
+    elif f.get("qualityLabel"):
+        m = re.match(r"(\d+)p", str(f["qualityLabel"]))
+        if m:
+            height = int(m.group(1)); width = height
+    # formatStreams are combined audio+video
+    combined = bool(f.get("_combined"))
+    return {
+        "format_id": str(f.get("itag") or ""),
+        "url": f.get("url"),
+        "ext": f.get("container") or (mime.split("/")[-1] if "/" in mime else "mp4"),
+        "width": width, "height": height, "fps": f.get("fps"),
+        "vcodec": (codecs if is_video else "none") if not combined else (codecs or "avc1"),
+        "acodec": (codecs if is_audio else "none") if not combined else "mp4a",
+        "tbr": int(f["bitrate"]) / 1000 if str(f.get("bitrate", "")).isdigit() else None,
+        "protocol": "https",
+    }
+
+def invidious_info(url):
+    """Return yt-dlp-shaped info dict from a public Invidious instance."""
+    vid = youtube_video_id(url)
+    if not vid:
+        raise ValueError("Could not read YouTube video ID from link")
+    last = None
+    for base in _invidious_instances():
+        try:
+            d = _http_get_json(f"{base}/api/v1/videos/{vid}", timeout=25)
+            if not d.get("title") or not (d.get("adaptiveFormats") or d.get("formatStreams")):
+                raise ValueError("empty Invidious response")
+            formats = []
+            for f in d.get("formatStreams") or []:
+                f = dict(f); f["_combined"] = True
+                formats.append(_parse_invidious_format(f))
+            for f in d.get("adaptiveFormats") or []:
+                formats.append(_parse_invidious_format(f))
+            formats = [f for f in formats if f["url"]]
+            thumbs = [{"url": t.get("url"), "width": t.get("width"),
+                       "height": t.get("height")}
+                      for t in d.get("videoThumbnails") or [] if t.get("url")]
+            # Captions -> subtitles shape used by transcript feature
+            subtitles = {}
+            for c in d.get("captions") or []:
+                curl = c.get("url") or ""
+                if curl.startswith("/"):
+                    curl = base + curl
+                if curl:
+                    lang = c.get("language_code") or "en"
+                    subtitles.setdefault(lang, []).append(
+                        {"url": curl, "ext": "vtt"})
+            return {
+                "id": vid, "title": d.get("title"),
+                "uploader": d.get("author"), "channel": d.get("author"),
+                "duration": d.get("lengthSeconds"),
+                "thumbnail": thumbs[0]["url"] if thumbs else None,
+                "thumbnails": thumbs, "formats": formats,
+                "subtitles": subtitles, "automatic_captions": {},
+                "extractor_key": "InvidiousFallback",
+                "_fallback_source": base,
+            }
+        except Exception as e:
+            last = e
+            continue
+    raise last or ValueError("Invidious fallback failed")
+
+def _download_to(url, path):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        src = urllib.request.urlopen(req, timeout=60)
+    except Exception:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        src = urllib.request.urlopen(req, timeout=60, context=ctx)
+    with src, open(path, "wb") as fh:
+        while True:
+            chunk = src.read(1024 * 256)
+            if not chunk:
+                break
+            fh.write(chunk)
+    if os.path.getsize(path) < 1000:
+        raise ValueError("downloaded stream too small")
+
+def invidious_download(url, base_opts):
+    """Download via Invidious streams + ffmpeg merge. Returns (info, path)."""
+    info = invidious_info(url)
+    fmt = str(base_opts.get("format") or "")
+    title = re.sub(r"[\\/:*?\"<>|]+", " ", info.get("title") or "video")
+    title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
+    formats = info["formats"]
+    audios = [f for f in formats if f["vcodec"] == "none" and f["acodec"] != "none"]
+    audios.sort(key=lambda f: (1 if str(f["acodec"]).startswith("mp4a") else 0,
+                               f.get("tbr") or 0), reverse=True)
+    if not audios:
+        raise ValueError("no audio stream in fallback")
+    tmpdir = tempfile.mkdtemp(prefix="yt-fallback-")
+    if base_opts.get("postprocessors"):
+        # Audio MP3 at requested quality
+        quality = "192"
+        for pp in base_opts["postprocessors"]:
+            if pp.get("preferredquality"):
+                quality = str(pp["preferredquality"])
+        src = os.path.join(tmpdir, "audio.in")
+        _download_to(audios[0]["url"], src)
+        out = os.path.join(DOWNLOAD_DIR, f"{title}.mp3")
+        subprocess.run(["ffmpeg", "-y", "-i", src, "-vn",
+                        "-codec:a", "libmp3lame", "-b:a", f"{quality}k", out],
+                       check=True, capture_output=True, timeout=900)
+        return info, out
+    videos = [f for f in formats if f["vcodec"] != "none"]
+    fid_match = re.match(r"([A-Za-z0-9._-]+)\+bestaudio", fmt)
+    chosen = None
+    if fid_match:
+        chosen = next((f for f in videos
+                       if f["format_id"] == fid_match.group(1)), None)
+    if chosen is None:
+        height = None
+        m = re.search(r"height<=(\d+)", fmt)
+        if m:
+            height = int(m.group(1))
+        cands = [f for f in videos if not height or (f.get("height") or 0) <= height]
+        cands.sort(key=lambda f: (f.get("height") or 0,
+                                  1 if str(f["vcodec"]).startswith("avc1") else 0,
+                                  f.get("tbr") or 0), reverse=True)
+        # Prefer H.264 at the top height for phone playback
+        if cands:
+            top_h = cands[0].get("height") or 0
+            same = [f for f in cands if (f.get("height") or 0) == top_h]
+            chosen = next((f for f in same
+                           if str(f["vcodec"]).startswith("avc1")), cands[0])
+    if chosen is None:
+        raise ValueError("no video stream in fallback")
+    out = os.path.join(DOWNLOAD_DIR, f"{title}.mp4")
+    if chosen["acodec"] != "none":
+        _download_to(chosen["url"], out)
+        return info, out
+    vpath = os.path.join(tmpdir, "video.in")
+    apath = os.path.join(tmpdir, "audio.in")
+    _download_to(chosen["url"], vpath)
+    _download_to(audios[0]["url"], apath)
+    subprocess.run(["ffmpeg", "-y", "-i", vpath, "-i", apath,
+                    "-c", "copy", "-movflags", "+faststart", out],
+                   check=True, capture_output=True, timeout=900)
+    return info, out
+
 def extract_with_fallback(url, base_opts, download=False):
     """extract_info with YouTube player-client fallback; other platforms once."""
     if not is_youtube(detect_platform(url)):
@@ -119,7 +474,7 @@ def extract_with_fallback(url, base_opts, download=False):
             filename = ydl.prepare_filename(info) if download else None
         return info, filename
     last_error = None
-    for attempt in YOUTUBE_ATTEMPTS:
+    for attempt_index, attempt in enumerate(YOUTUBE_ATTEMPTS):
         opts = dict(base_opts)
         opts["extractor_args"] = {"youtube": {
             "player_client": attempt["player_client"]}}
@@ -139,6 +494,23 @@ def extract_with_fallback(url, base_opts, download=False):
             last_error = e
             if not _is_retryable_youtube_error(e):
                 raise
+            # After the two strongest clients fail with a bot block, try the
+            # Invidious public-instance fallback instead of grinding through
+            # every remaining client on a blocked datacenter IP.
+            if attempt_index >= 1:
+                try:
+                    if download:
+                        return invidious_download(url, base_opts)
+                    return invidious_info(url), None
+                except Exception:
+                    pass  # fall through to remaining yt-dlp clients
+    # Last resort after all clients
+    try:
+        if download:
+            return invidious_download(url, base_opts)
+        return invidious_info(url), None
+    except Exception:
+        pass
     raise last_error
 
 def get_info(url):
@@ -223,6 +595,7 @@ def api_info():
         extractor=info.get("extractor_key"), qualities=qualities,
         platform=platform, cover_label=cover_label(platform),
         preview_url=preview_url, preview_label=preview_label,
+        **transcript_meta(info),
     )
 
 @app.route("/api/download")
@@ -232,6 +605,34 @@ def api_download():
     if not url.startswith("http"):
         return "Paste a valid video link first.", 400
     platform = detect_platform(url)
+    if kind == "transcript":
+        fmt = request.args.get("format", "txt").lower()
+        if fmt not in ("txt", "srt"):
+            fmt = "txt"
+        try:
+            info = get_info(url)
+        except Exception as e:
+            return clean_error(e, url), 400
+        track = pick_caption_track(info)
+        if not track:
+            return ("No transcript or captions are available for this video. "
+                    "Transcript works when the video has subtitles or automatic "
+                    "captions, which many YouTube videos have."), 404
+        try:
+            raw = _fetch_text(track["format"]["url"])
+            cues = parse_captions(raw, track["format"].get("ext"))
+        except Exception:
+            cues = []
+        if not cues:
+            return ("Transcript could not be downloaded for this video. "
+                    "Please try again, or try another video with captions."), 502
+        content = transcript_srt(cues) if fmt == "srt" else transcript_txt(cues)
+        title = re.sub(r"[\\/:*?\"<>|]+", " ", info.get("title") or "video")
+        title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
+        fname = f"{title} transcript ({track['language']}).{fmt}"
+        return Response(content, mimetype="text/plain; charset=utf-8", headers={
+            "Content-Disposition":
+                f"attachment; filename*=UTF-8''{quote(fname)}"})
     if kind in ("thumbnail", "cover"):
         try:
             info = get_info(url)
@@ -344,7 +745,7 @@ button:hover{filter:brightness(1.06)}button:disabled{opacity:.55;cursor:wait}
 .note{margin-top:30px;color:#8a857c;font-size:13px;line-height:1.6}
 </style></head><body><div class="wrap">
 <h1>Social Video <span>Downloader.</span></h1>
-<p class="sub">Paste a video link and the platform is detected automatically. Download video in different qualities, separate MP3 audio, and thumbnail or cover image. Free, unlimited downloads, no ads.</p>
+<p class="sub">Paste a video link and the platform is detected automatically. Download video in different qualities, separate MP3 audio, thumbnail or cover image, and transcript file where captions are available. Free, unlimited downloads, no ads.</p>
 <div class="platforms"><span>YouTube</span><span>YouTube Shorts</span><span>Instagram Reels</span><span>TikTok</span><span>X (Twitter)</span><span>LinkedIn</span><span>Facebook</span><span>MX Player</span></div>
 <div class="row"><input id="url" placeholder="Paste a YouTube, Instagram Reel, TikTok, LinkedIn or MX Player link" oninput="showPlatform()">
 <button id="fetch" onclick="fetchInfo()">Fetch Video</button></div>
@@ -366,6 +767,12 @@ button:hover{filter:brightness(1.06)}button:disabled{opacity:.55;cursor:wait}
 </div></div>
 <div class="group"><h3 id="coverGroupTitle">Cover</h3>
 <div class="btns"><a class="t" id="dlThumb" href="#">Download Thumbnail</a></div></div>
+<div class="group"><h3>Transcript</h3>
+<div class="meta" id="transcriptMeta" style="margin-bottom:10px"></div>
+<div class="btns">
+<a class="a" id="dlTranscriptTxt" href="#">Download Transcript TXT</a>
+<a class="a" id="dlTranscriptSrt" href="#">Download Transcript SRT</a>
+</div></div>
 </div>
 <p class="note">Note: Download only your own videos or content you have permission to download. Private, age-restricted, login-only and DRM-protected videos cannot be downloaded. MX Player videos are usually DRM-protected, and LinkedIn or Instagram may ask for login on some videos. Large videos take time, please wait after clicking download.</p>
 </div><script>
@@ -418,6 +825,17 @@ async function fetchInfo(){
   qs.slice().reverse().forEach(function(item){var a=document.createElement('a');a.className='v';a.textContent=item.label+'p';a.title='Download video '+item.label+'p';a.href='/api/download'+q+'&kind=video&label='+item.label+(item.format_id?'&format_id='+encodeURIComponent(item.format_id):'&height='+item.height);vb.appendChild(a);});
   [320,192,128,64].forEach(function(k){var el=document.getElementById('dlAudio'+k);el.textContent='MP3 '+k+' kbps';el.title='Download audio MP3 '+k+' kbps';el.href='/api/download'+q+'&kind=audio&quality='+k;});
   var th=document.getElementById('dlThumb');th.textContent='Download '+(d.cover_label||'Thumbnail');th.href='/api/download'+q+'&kind=cover';
+  var tm=document.getElementById('transcriptMeta');
+  var tt=document.getElementById('dlTranscriptTxt'),ts=document.getElementById('dlTranscriptSrt');
+  tt.href='/api/download'+q+'&kind=transcript&format=txt';
+  ts.href='/api/download'+q+'&kind=transcript&format=srt';
+  if(d.transcript_available){
+    tm.textContent='Transcript available: '+(d.transcript_language||'')+' ('+(d.transcript_source||'Captions')+')';
+    tt.style.opacity='';tt.style.pointerEvents='';ts.style.opacity='';ts.style.pointerEvents='';
+  }else{
+    tm.textContent='No transcript or captions are available for this video.';
+    tt.style.opacity='.45';tt.style.pointerEvents='none';ts.style.opacity='.45';ts.style.pointerEvents='none';
+  }
   card.style.display='block';
  }catch(e){err.textContent=e.message;err.style.display='block';}
  btn.disabled=false;btn.textContent='Fetch Video';
