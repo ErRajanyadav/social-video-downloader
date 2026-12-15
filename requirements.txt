@@ -1,9 +1,11 @@
 flask
 # Latest yt-dlp. [default] pulls the matching yt-dlp-ejs challenge-solver
-# scripts (required for full YouTube formats); [deno] installs the Deno
-# JS runtime yt-dlp enables by default (Node 22+ is also enabled in code
-# when present, e.g. in Docker). curl-cffi enables Chrome impersonation.
-yt-dlp[default,curl-cffi,deno]>=2026.12.12
+# scripts (required for full YouTube formats). ONE JS runtime only for
+# free-tier RAM: Node 22 from the Docker image (app.py prefers node,
+# deno only as laptop fallback if already installed; the [deno] extra
+# was dropped so Docker does not carry/run a second JS engine).
+# curl-cffi enables Chrome impersonation.
+yt-dlp[default,curl-cffi]>=2026.12.12
 bgutil-ytdlp-pot-provider==2.0.2
 # yt-dlp SOCKS5 proxy support (YouTube via Cloudflare WARP wireproxy,
 # YT_PROXY=socks5://127.0.0.1:1080 in Docker; see start.sh).

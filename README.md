@@ -193,3 +193,29 @@ residential IP. It changes the egress address YouTube sees, which can
 help when the host IP is bot-blocked, but YouTube may still block WARP
 ranges; there is no guarantee. The laptop version (home IP) remains the
 most reliable YouTube route.
+
+## Free-tier memory fix (15 Dec 2026, night)
+
+The Render free instance (~512 MB RAM) was dying during YouTube
+extraction via WARP, returning an HTML 502. Footprint reduced:
+
+- Gunicorn: 1 worker x 2 threads (was 4), `--max-requests 50` worker
+  recycling so leaked yt-dlp/JS-engine memory cannot accumulate to OOM,
+  `--timeout 600` kept for long downloads.
+- bgutil PO-token Node sidecar OFF when WARP is on (WARP egress IP is
+  the fix); it only runs with `WARP_ENABLED=0` or `BGUTIL_ENABLED=1`.
+  app.py also only sends the PO-token extractor arg in that case.
+- One JS runtime only: Node from the Docker image (`yt-dlp[deno]`
+  extra dropped; Deno remains a laptop fallback if already installed).
+- YouTube via WARP: only 3 player-client attempts (default, android_vr,
+  ios); direct mode trimmed to 5. A genuinely low-res video (max <360p)
+  is accepted immediately instead of burning every client.
+- Lighter yt-dlp opts: no comments, no sidecar files, no playlist
+  expansion, skip HLS + translated subtitles (DASH kept for HD),
+  socket timeout 15s, fewer retries, 1 concurrent fragment, no runtime
+  GitHub component fetch.
+- ONE extraction/download at a time (lock, 60s queue), then a JSON
+  503 "busy" error. Invidious/Piped fallback race capped at 3 threads.
+- All `/api/*` errors are JSON (never HTML), and the page tolerates a
+  non-JSON response (e.g. Render HTML 502 while restarting) with a
+  clear "wait a minute" message.

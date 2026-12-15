@@ -236,26 +236,46 @@ def _find_js_runtime(name):
     return None
 
 def js_runtimes_opt():
-    runtimes = {}
-    for name in ("deno", "node"):
+    # ONE runtime only (free-tier memory): Node is already in the Docker
+    # image; Deno is only a fallback for laptop runs without Node.
+    # Running both engines per extraction wastes RAM on Render free.
+    forced = os.environ.get("JS_RUNTIME", "").strip().lower()
+    names = (forced,) if forced in ("node", "deno") else ("node", "deno")
+    for name in names:
         path = _find_js_runtime(name)
         if path:
-            runtimes[name] = {"path": path}
-    return runtimes
+            return {name: {"path": path}}
+    return {}
 
 def apply_yt_dlp_common_opts(opts, youtube=False):
-    """EJS runtime + gentle pacing so one server IP looks less bot-like."""
+    """Lightweight opts for Render free tier (~512 MB RAM).
+
+    The instance was dying (HTML 502) during YouTube extraction: every
+    player-client attempt spawns a JS engine for the EJS challenge, and
+    comments / translated subtitles / HLS manifests bloat the info dict.
+    Keep extraction lean: no comments, no sidecar files, no playlist
+    expansion, short socket timeout, few retries, one fragment at a time.
+    """
     runtimes = js_runtimes_opt()
     if runtimes:
         opts.setdefault("js_runtimes", runtimes)
-    # ejs scripts normally come from yt-dlp[default]; allow GitHub fetch
-    # only as a safety net if the installed package is mismatched.
-    opts.setdefault("remote_components", ["ejs:github"])
+    # ejs scripts ship with yt-dlp[default]; do NOT allow a GitHub fetch
+    # at runtime (extra network + memory, and a hang risk on free tier).
+    opts.setdefault("getcomments", False)
+    opts.setdefault("writeinfojson", False)
+    opts.setdefault("writedescription", False)
+    opts.setdefault("writeannotations", False)
+    opts.setdefault("writesubtitles", False)
+    opts.setdefault("writeautomaticsub", False)
+    opts.setdefault("noplaylist", True)
+    opts.setdefault("socket_timeout", 15)
+    opts.setdefault("retries", 2)
+    opts.setdefault("fragment_retries", 2)
+    opts.setdefault("extractor_retries", 1)
+    opts.setdefault("concurrent_fragments", 1)
+    opts.setdefault("http_chunk_size", 1048576)
     if youtube:
-        opts.setdefault("sleep_interval_requests", 0.75)
-        opts.setdefault("sleep_interval", 1)
-        opts.setdefault("max_sleep_interval", 3)
-        opts.setdefault("concurrent_fragments", 1)
+        opts.setdefault("sleep_interval_requests", 0.5)
     return opts
 
 # ---- YouTube-only proxy (Cloudflare WARP via wireproxy in Docker) ----
@@ -318,9 +338,14 @@ def _is_proxy_error(e):
         "socks", "proxyerror", "proxy error", "tunnel connection failed",
         "failed to establish a new connection", "connection refused"))
 
-# Simple queue: at most 2 extraction/download jobs at once on this small
-# free server; extra requests wait instead of hammering platforms.
-_EXTRACT_SEMAPHORE = threading.BoundedSemaphore(2)
+# ONE extraction/download at a time: Render free is ~512 MB and a single
+# yt-dlp + JS-engine extraction can spike past that; two at once OOM-kills
+# the instance (HTML 502 for everyone). Extra requests queue briefly,
+# then get a clean JSON "busy" error instead of a dead instance.
+_EXTRACT_SEMAPHORE = threading.BoundedSemaphore(1)
+
+class BusyError(RuntimeError):
+    """Extraction queue full; caller should return HTTP 503 JSON."""
 # Simple per-IP rate limit for /api/info (fetch spam protection).
 _INFO_LAST = {}
 _INFO_LOCK = threading.Lock()
@@ -383,10 +408,16 @@ YOUTUBE_ATTEMPTS = [
     {"player_client": ["android_vr"]},
     {"player_client": ["default"]},
     {"player_client": ["web_safari"], "impersonate": True},
-    {"player_client": ["ios"]},
-    {"player_client": ["android"]},
     {"player_client": ["tv"]},
-    {"player_client": ["web_safari"]},
+]
+# Via WARP the egress IP is the fix, so PO token/bgutil/deno are off and
+# only 3 light attempts run (default first: full formats when IP passes;
+# mweb without PO token usually returns 360p-only and wastes a JS-engine
+# spawn). Fewer attempts = far less RAM/time before success or fallback.
+YOUTUBE_ATTEMPTS_WARP = [
+    {"player_client": ["default"]},
+    {"player_client": ["android_vr"]},
+    {"player_client": ["ios"]},
 ]
 
 def _is_retryable_youtube_error(e):
@@ -894,10 +925,10 @@ def invidious_info(url):
     racers = ([(_invidious_one, b) for b in _invidious_instances()]
               + [(_piped_one, b) for b in _piped_instances()])
     errors = []
-    pool = ThreadPoolExecutor(max_workers=min(8, len(racers)))
+    pool = ThreadPoolExecutor(max_workers=min(3, len(racers)))  # free-tier RAM
     try:
         futures = {pool.submit(fn, base, vid): base for fn, base in racers}
-        for fut in as_completed(futures, timeout=35):
+        for fut in as_completed(futures, timeout=25):
             base = futures[fut]
             try:
                 return fut.result()
@@ -1033,9 +1064,10 @@ def invidious_download(url, base_opts):
 
 
 def extract_with_fallback(url, base_opts, download=False):
-    """Queued extract: max 2 jobs at once, others wait up to 90s."""
-    if not _EXTRACT_SEMAPHORE.acquire(timeout=90):
-        raise RuntimeError("Server is busy with other downloads. Please try again in a minute.")
+    """Queued extract: ONE job at a time (free-tier RAM), queue up to 60s."""
+    if not _EXTRACT_SEMAPHORE.acquire(timeout=60):
+        raise BusyError("Server is busy with another download right now. "
+                        "Please try again in a minute.")
     try:
         return _extract_with_fallback_inner(url, base_opts, download=download)
     finally:
@@ -1061,16 +1093,25 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     proxy = _youtube_proxy()
     if proxy:
         log.info("youtube via proxy %s", _mask_proxy(proxy))
+    attempts = YOUTUBE_ATTEMPTS_WARP if proxy else YOUTUBE_ATTEMPTS
     attempt_index = 0
-    while attempt_index < len(YOUTUBE_ATTEMPTS):
-        attempt = YOUTUBE_ATTEMPTS[attempt_index]
+    while attempt_index < len(attempts):
+        attempt = attempts[attempt_index]
         opts = apply_yt_dlp_common_opts(dict(base_opts), youtube=True)
         opts["proxy"] = proxy or ""
-        opts.setdefault("socket_timeout", 20)
-        extractor_args = {"youtube": {"player_client": attempt["player_client"]}}
+        # Skip HLS manifests (unused; preview/download use progressive +
+        # DASH) and translated subtitles (hundreds of caption tracks bloat
+        # the info dict). DASH stays: it carries the HD qualities.
+        extractor_args = {"youtube": {
+            "player_client": attempt["player_client"],
+            "skip": ["hls", "translated_subs"],
+        }}
+        # PO token/bgutil only when NOT on WARP (or explicitly forced):
+        # the Node sidecar + token fetch cost RAM/time and WARP's egress
+        # IP is the actual fix. BGUTIL_ENABLED=1 forces it on.
         pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
-        if pot_url:
-            # bgutil PO-token sidecar in Docker (see Dockerfile/start.sh).
+        if pot_url and (not proxy
+                        or os.environ.get("BGUTIL_ENABLED") == "1"):
             extractor_args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
         opts["extractor_args"] = extractor_args
         if attempt.get("impersonate"):
@@ -1091,7 +1132,10 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
             if not download:
                 heights = [f.get("height") or 0 for f in info.get("formats") or []
                            if f.get("vcodec") not in (None, "none")]
-                if heights and max(heights) <= 360 and attempt_index < len(YOUTUBE_ATTEMPTS) - 1:
+                # ==360 only: format-18-only result. A genuinely low-res
+                # video (max <360, e.g. 240p old uploads) is accepted at
+                # once instead of burning every client + fallback race.
+                if heights and max(heights) == 360 and attempt_index < len(attempts) - 1:
                     if poor_info is None:
                         poor_info = info
                     log.info("youtube client=%s only %sp, trying next client",
@@ -1146,7 +1190,7 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
 
 def get_info(url):
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
-            "retries": 3, "fragment_retries": 3}
+            "retries": 1, "fragment_retries": 1}
     info, _ = extract_with_fallback(url, opts, download=False)
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0]
@@ -1356,6 +1400,28 @@ def generic_media_info(url, platform):
             "_media_type": "video" if video else "photo",
             "_photo_url": image}
 
+def _json_error(message, status=400, platform=None):
+    body = {"error": message}
+    if platform:
+        body["platform"] = platform
+    return jsonify(**body), status
+
+@app.errorhandler(404)
+@app.errorhandler(405)
+@app.errorhandler(500)
+@app.errorhandler(502)
+@app.errorhandler(503)
+def _api_error_handler(e):
+    # API callers always get JSON, never an HTML error page (the old
+    # HTML 502 broke the page's r.json() parse when the instance died).
+    if request.path.startswith("/api/"):
+        status = getattr(e, "code", 500) or 500
+        msg = ("Server is busy right now. Please try again in a minute."
+               if status == 503 else
+               "Server could not finish this request. Please try again.")
+        return _json_error(msg, status)
+    return e
+
 @app.route("/api/diag/youtube")
 def api_diag_youtube():
     """Live diagnosis: which Invidious instances answer from THIS server IP."""
@@ -1390,7 +1456,8 @@ def api_diag_youtube():
         yt_proxy=_mask_proxy(yt_proxy) if yt_proxy else None,
         yt_dlp_version=yt_dlp.version.__version__,
         js_runtimes={k: v.get("path") for k, v in js_runtimes_opt().items()},
-        youtube_attempts=[a["player_client"] for a in YOUTUBE_ATTEMPTS],
+        youtube_attempts=[a["player_client"] for a in (YOUTUBE_ATTEMPTS_WARP if yt_proxy else YOUTUBE_ATTEMPTS)],
+        bgutil_enabled=bool(os.environ.get("BGUTIL_POT_URL")) and (not yt_proxy or os.environ.get("BGUTIL_ENABLED") == "1"),
         note="ipv4.via=ipv4-direct means A-record connect with hostname "
              "SNI/Host (Render has no IPv6 route; dual-stack hosts "
              "otherwise fail Errno 101)",
@@ -1417,6 +1484,8 @@ def api_info():
                        platform=platform), 429
     try:
         info = get_info(url)
+    except BusyError as e:
+        return _json_error(str(e), 503, platform)
     except Exception as e:
         if not is_youtube(platform):
             info = generic_media_info(url, platform)
@@ -1536,11 +1605,14 @@ def api_preview():
     streams fragmented MP4 to the browser player."""
     url = request.args.get("url", "").strip()
     if not url.startswith("http"):
-        return "Paste a valid video link first.", 400
+        return _json_error("Paste a valid video link first.", 400)
+    platform = detect_platform(url)
     try:
         info = get_info(url)
+    except BusyError as e:
+        return _json_error(str(e), 503, platform)
     except Exception as e:
-        return clean_error(e, url), 400
+        return _json_error(clean_error(e, url), 400, platform)
     formats = info.get("formats") or []
     vids = [f for f in formats if f.get("vcodec") not in (None, "none")
             and f.get("acodec") == "none" and f.get("url")
@@ -1549,7 +1621,7 @@ def api_preview():
             and f.get("acodec") not in (None, "none") and f.get("url")
             and not str(f.get("protocol", "")).startswith(("m3u8", "http_dash"))]
     if not vids or not auds:
-        return "Preview with sound is not available for this video.", 404
+        return _json_error("Preview with sound is not available for this video.", 404)
     vids.sort(key=lambda f: (1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
                              -abs(min(f.get("height") or 480, 720) - 480)),
               reverse=True)
@@ -1580,7 +1652,7 @@ def api_download():
     url = request.args.get("url", "").strip()
     kind = request.args.get("kind", "video")
     if not url.startswith("http"):
-        return "Paste a valid video link first.", 400
+        return _json_error("Paste a valid video link first.", 400)
     platform = detect_platform(url)
     if kind == "transcript":
         fmt = request.args.get("format", "txt").lower()
@@ -1588,6 +1660,8 @@ def api_download():
             fmt = "txt"
         try:
             info = get_info(url)
+        except BusyError as e:
+            return _json_error(str(e), 503, platform)
         except Exception as e:
             if is_youtube(platform) and youtube_video_id(url):
                 vid = youtube_video_id(url)
@@ -1604,23 +1678,26 @@ def api_download():
                         content, mimetype="text/plain; charset=utf-8",
                         headers={"Content-Disposition":
                                  f"attachment; filename*=UTF-8''{quote(fname)}"})
-                return ("No transcript or captions are available for this "
-                        "video. Transcript works when the video has "
-                        "subtitles or automatic captions."), 404
-            return clean_error(e, url), 400
+                return _json_error(
+                    "No transcript or captions are available for this "
+                    "video. Transcript works when the video has "
+                    "subtitles or automatic captions.", 404)
+            return _json_error(clean_error(e, url), 400, platform)
         track = pick_caption_track(info)
         if not track:
-            return ("No transcript or captions are available for this video. "
-                    "Transcript works when the video has subtitles or automatic "
-                    "captions, which many YouTube videos have."), 404
+            return _json_error(
+                "No transcript or captions are available for this video. "
+                "Transcript works when the video has subtitles or automatic "
+                "captions, which many YouTube videos have.", 404)
         try:
             raw = _fetch_text(track["format"]["url"])
             cues = parse_captions(raw, track["format"].get("ext"))
         except Exception:
             cues = []
         if not cues:
-            return ("Transcript could not be downloaded for this video. "
-                    "Please try again, or try another video with captions."), 502
+            return _json_error(
+                "Transcript could not be downloaded for this video. "
+                "Please try again, or try another video with captions.", 502)
         content = transcript_srt(cues) if fmt == "srt" else transcript_txt(cues)
         title = re.sub(r"[\\/:*?\"<>|]+", " ", info.get("title") or "video")
         title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
@@ -1645,7 +1722,7 @@ def api_download():
             # Instagram: yt-dlp thumbnail list, biggest (reel cover) first.
             candidates = best_thumbnails(info)
             if not candidates:
-                return "No cover image found for this link.", 404
+                return _json_error("No cover image found for this link.", 404)
             # YouTube: try highest quality thumbnail first
             vid = info.get("id")
             if is_youtube(platform) and vid:
@@ -1668,7 +1745,7 @@ def api_download():
                 except Exception:
                     continue
             if not data:
-                return "Cover image download failed.", 502
+                return _json_error("Cover image download failed. Please try again.", 502)
             fname = ("reel-cover.jpg" if platform == "Instagram"
                      else "photo.jpg" if kind == "photo" or platform == "Pinterest"
                      else "thumbnail.jpg")
@@ -1678,7 +1755,7 @@ def api_download():
             inline = request.args.get("inline") == "1"
             return send_file(tmp, as_attachment=not inline, download_name=fname)
         except Exception as e:
-            return clean_error(e, url), 400
+            return _json_error(clean_error(e, url), 400, platform)
 
     quality = request.args.get("quality", "192")
     if quality not in ("320", "192", "128", "64"):
@@ -1701,7 +1778,7 @@ def api_download():
             fmt = "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
         opts = {"format": fmt, "merge_output_format": "mp4",
                 "outtmpl": out, "quiet": True, "no_warnings": True}
-    opts.update({"retries": 3, "fragment_retries": 3})
+    opts.update({"retries": 2, "fragment_retries": 2})
     try:
         info, path = extract_with_fallback(url, opts, download=True)
         if kind == "audio":
@@ -1722,10 +1799,12 @@ def api_download():
                     os.replace(path, hpath)
                 path = hpath
         if not os.path.exists(path):
-            return "Download finished but file was not found.", 500
+            return _json_error("Download finished but file was not found.", 500)
         return send_file(path, as_attachment=True)
+    except BusyError as e:
+        return _json_error(str(e), 503, platform)
     except Exception as e:
-        return clean_error(e, url), 400
+        return _json_error(clean_error(e, url), 400, platform)
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -2038,7 +2117,7 @@ async function fetchInfo(){
  err.style.display='none';card.style.display='none';btn.disabled=true;btn.textContent='Fetching Video...';
  try{
   const r=await fetch('/api/info',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
-  const d=await r.json();
+  const d=await r.json().catch(function(){return{error:'Server is busy or restarting. Please wait a minute and try again.'};});
   if(!r.ok)throw new Error(d.error||'Failed');
   current=url;
   var platform=d.platform||detectPlatform(url), ig=platform==='Instagram';

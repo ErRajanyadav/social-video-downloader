@@ -45,16 +45,15 @@ RUN set -eu; \
     wgcf --help >/dev/null; \
     wireproxy -v
 # Node runtime + built PO-token server (same container, localhost only).
-# Node 22+ is also a yt-dlp EJS JavaScript runtime (enabled in app.py);
-# Deno (yt-dlp's default runtime) is installed by the yt-dlp[deno] extra
-# in requirements.txt, so both engines are present at no extra cost.
+# Node 22 is THE yt-dlp EJS JavaScript runtime (app.py passes it
+# explicitly). No Deno: one JS engine only, for Render free-tier RAM.
+# The bgutil sidecar only starts when WARP is off (see start.sh).
 COPY --from=potbuild /usr/local/bin/node /usr/local/bin/node
 COPY --from=potbuild /pot/server /opt/bgutil-server
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && node --version \
-    && python -c "import shutil,sys,os; d=shutil.which('deno') or os.path.join(os.path.dirname(sys.executable),'deno'); print('deno:',d); assert os.path.isfile(d), 'deno runtime missing'" \
     && python -c "import socks; print('PySocks:', socks.__version__)"
 COPY app.py README.md start.sh ./
 RUN mkdir -p downloads && chmod +x start.sh
