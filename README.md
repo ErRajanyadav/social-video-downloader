@@ -288,3 +288,42 @@ could show Render's 502 page. Three causes, all fixed:
   retry on 502/503 and an on-page message, instead of navigating
   to an error page. CORS for the GitHub Pages frontend
   (errajanyadav.github.io) is in app.py, with `/api/health`.
+
+## Speed fixes (16 Dec 2026)
+
+Raj Sir reported the site felt very slow. Main causes: sequential
+YouTube player clients (a slow/blocked first client burned its full
+timeout before the next started), no gzip/cache headers on the page,
+and the free instance sleeping between visits.
+
+- Staggered parallel client race (info fetch only, never downloads):
+  the strongest player client starts alone; only if it has not
+  finished within `YT_RACE_DELAY` seconds (default 4) does the second
+  client start in parallel, and the first good result wins. A
+  360p-only result never beats waiting for the other racer. The
+  common fast case still spawns exactly one JS engine, so Render
+  free memory stays flat; `YT_RACE=0` disables the race. A losing
+  racer thread cannot be killed in Python: it is daemonised, bounded
+  by the same socket timeouts, and its result is discarded.
+- Singleflight cache: concurrent fetches of the same link (double
+  tap, paste-prefetch + Fetch click, two tabs) share one extraction.
+  Info cache raised to 64 entries; cached fetches are exempt from
+  the per-IP rate limit. After a fetch, thumbnail bytes and the
+  transcript are warmed in the background (light calls only, never
+  extraction) so those clicks are instant.
+- Paste-prefetch: 700 ms after a valid link is pasted/typed, the page
+  quietly fetches info in the background; pressing Fetch Video then
+  answers from cache/singleflight instead of starting cold.
+- Gzip for page/JSON/transcript text responses (never file
+  downloads or preview streams), page minified at startup (CSS/HTML/
+  JS whitespace only, JS logic byte-identical), strong ETag with
+  304 revalidation, `Cache-Control: public, max-age=300,
+  stale-while-revalidate=86400` on the page.
+- Keep-alive: `GET /api/ping` (and `/ping`) returns a 2-byte `ok`
+  with no proxy check or extraction, for external pingers; the page
+  itself pings every 4 minutes while open so the free instance does
+  not fall asleep between paste and download. Note: an external
+  pinger is still needed to keep it awake when nobody has the page
+  open, and Render free sleep policy can change.
+- Removed the 0.5 s artificial `sleep_interval_requests` pacing and
+  cached the JS-runtime lookup.

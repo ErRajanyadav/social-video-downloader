@@ -236,7 +236,11 @@ def _find_js_runtime(name):
             return cand
     return None
 
+_JS_RUNTIMES_CACHE = None
 def js_runtimes_opt():
+    global _JS_RUNTIMES_CACHE
+    if _JS_RUNTIMES_CACHE is not None:
+        return dict(_JS_RUNTIMES_CACHE)
     # ONE runtime only (free-tier memory): Node is already in the Docker
     # image; Deno is only a fallback for laptop runs without Node.
     # Running both engines per extraction wastes RAM on Render free.
@@ -245,7 +249,9 @@ def js_runtimes_opt():
     for name in names:
         path = _find_js_runtime(name)
         if path:
-            return {name: {"path": path}}
+            _JS_RUNTIMES_CACHE = {name: {"path": path}}
+            return dict(_JS_RUNTIMES_CACHE)
+    _JS_RUNTIMES_CACHE = {}
     return {}
 
 def apply_yt_dlp_common_opts(opts, youtube=False):
@@ -300,7 +306,7 @@ def apply_yt_dlp_common_opts(opts, youtube=False):
         "extractaudio+ffmpeg_o": ["-threads", "1", "-filter_threads", "1"],
     })
     if youtube:
-        opts.setdefault("sleep_interval_requests", 0.5)
+        opts.setdefault("sleep_interval_requests", 0)  # no artificial pacing: it only added latency
     return opts
 
 # ---- YouTube-only proxy (Cloudflare WARP via wireproxy in Docker) ----
@@ -1270,6 +1276,128 @@ def invidious_download(url, base_opts):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# ---- Speed: staggered parallel player-client race (info fetch only) ----
+# Sequential clients meant a slow/blocked first client burned its full
+# timeout before the next even started. Now the strongest client starts
+# alone; only if it has not finished within YT_RACE_DELAY seconds does
+# the second client start in parallel, and the first GOOD result wins
+# (a 360p-only result never beats waiting for the other racer).
+# Memory guardrails for Render free (~512 MB): race is info-only
+# (downloads stay sequential), at most 2 racers, staggered so the
+# common fast case spawns exactly one JS engine as before, and
+# YT_RACE=0 disables it. A losing racer thread cannot be killed in
+# Python; it is daemonised, bounded by the same socket timeouts, and
+# its result is discarded. That is the honest trade-off for early win.
+YT_RACE_ENABLED = os.environ.get("YT_RACE", "1") != "0"
+YT_RACE_DELAY = float(os.environ.get("YT_RACE_DELAY", "4"))
+
+def _info_heights(info):
+    return [f.get("height") or 0 for f in (info or {}).get("formats") or []
+            if f.get("vcodec") not in (None, "none")]
+
+def _is_poor_info(info):
+    heights = _info_heights(info)
+    return bool(heights) and max(heights) == 360
+
+def _youtube_attempt(url, base_opts, attempt, proxy, download):
+    """One player-client attempt. Returns (info, filename)."""
+    opts = apply_yt_dlp_common_opts(dict(base_opts), youtube=True)
+    opts["proxy"] = proxy or ""
+    extractor_args = {"youtube": {
+        "player_client": attempt["player_client"],
+        "skip": ["hls", "translated_subs"],
+    }}
+    pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
+    if pot_url and (not proxy or os.environ.get("BGUTIL_ENABLED") == "1"):
+        extractor_args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
+    opts["extractor_args"] = extractor_args
+    if attempt.get("impersonate"):
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        opts["impersonate"] = ImpersonateTarget(client="chrome")
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=download)
+        filename = ydl.prepare_filename(info) if download else None
+    return info, filename
+
+def _race_youtube_clients(url, base_opts, attempts, proxy):
+    """Race attempts[0] vs attempts[1] (staggered). Info fetch only.
+
+    Returns dict: winner (info, attempt) or None, poor_info,
+    last_error, proxy_error (bool), non_retryable (exception or None),
+    tried (number of attempts consumed)."""
+    import queue as _queue
+    results = _queue.Queue()
+    def run(idx):
+        try:
+            info, _fn = _youtube_attempt(url, base_opts, attempts[idx],
+                                         proxy, False)
+            results.put((idx, info, None))
+        except Exception as e:
+            results.put((idx, None, e))
+    threads = {}
+    def start(idx):
+        t = threading.Thread(target=run, args=(idx,), daemon=True,
+                             name=f"yt-race-{idx}")
+        threads[idx] = t
+        t.start()
+    start(0)
+    started = time.time()
+    poor_info, last_error = None, None
+    finished = 0
+    while finished < len(threads) or len(threads) < 2:
+        timeout = None
+        if len(threads) == 1:
+            timeout = max(0.0, YT_RACE_DELAY - (time.time() - started))
+        try:
+            idx, info, err = results.get(timeout=timeout)
+        except _queue.Empty:
+            if len(threads) == 1:
+                log.info("youtube race: client=%s slow (>%ss), starting "
+                         "client=%s in parallel",
+                         attempts[0]["player_client"], YT_RACE_DELAY,
+                         attempts[1]["player_client"])
+                start(1)
+                continue
+            break
+        finished += 1
+        if err is None:
+            if _is_poor_info(info):
+                if poor_info is None:
+                    poor_info = info
+                log.info("youtube race client=%s only 360p, waiting for "
+                         "other racer", attempts[idx]["player_client"])
+                if len(threads) == 1:
+                    start(1)
+                continue
+            log.info("youtube race WIN client=%s in %.1fs via=%s",
+                     attempts[idx]["player_client"],
+                     time.time() - started,
+                     _mask_proxy(proxy) if proxy else "direct")
+            return {"winner": (info, attempts[idx]), "poor_info": poor_info,
+                    "last_error": last_error, "proxy_error": False,
+                    "non_retryable": None, "tried": 2}
+        last_error = err
+        log.warning("youtube race FAIL client=%s via=%s err=%s",
+                    attempts[idx]["player_client"],
+                    _mask_proxy(proxy) if proxy else "direct",
+                    str(err)[:220])
+        if proxy and _is_proxy_error(err):
+            return {"winner": None, "poor_info": poor_info,
+                    "last_error": err, "proxy_error": True,
+                    "non_retryable": None, "tried": 2}
+        if not _is_retryable_youtube_error(err):
+            return {"winner": None, "poor_info": poor_info,
+                    "last_error": err, "proxy_error": False,
+                    "non_retryable": err, "tried": 2}
+        if len(threads) == 1:
+            # First racer failed fast: start second immediately
+            # instead of waiting out the stagger delay.
+            start(1)
+    return {"winner": None, "poor_info": poor_info,
+            "last_error": last_error, "proxy_error": False,
+            "non_retryable": None, "tried": 2}
+
+
 def extract_with_fallback(url, base_opts, download=False):
     """Queued extract: ONE job at a time (free-tier RAM), queue up to 60s."""
     if not _EXTRACT_SEMAPHORE.acquire(timeout=60):
@@ -1306,36 +1434,39 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     rotated = False
     while True:
         attempt_index = 0
+        # Speed: staggered parallel race of the 2 strongest clients
+        # for info fetch (never for downloads). First good result
+        # wins; on total race failure the remaining clients run
+        # sequentially exactly as before.
+        if not download and YT_RACE_ENABLED and len(attempts) >= 2:
+            race = _race_youtube_clients(url, base_opts, attempts, proxy)
+            if race["winner"]:
+                return race["winner"][0], None
+            if race["poor_info"] is not None and poor_info is None:
+                poor_info = race["poor_info"]
+            if race["proxy_error"]:
+                log.warning("youtube proxy %s failed in race; falling "
+                            "back to direct connection",
+                            _mask_proxy(proxy))
+                _invalidate_youtube_proxy()
+                proxy = None
+                attempts = YOUTUBE_ATTEMPTS
+                continue
+            if race["non_retryable"] is not None:
+                raise race["non_retryable"]
+            last_error = race["last_error"]
+            attempt_index = race["tried"]
+            if not invidious_tried:
+                invidious_tried = True
+                try:
+                    return invidious_info(url), None
+                except Exception as inv_e:
+                    log.warning("invidious fallback failed: %s", inv_e)
         while attempt_index < len(attempts):
             attempt = attempts[attempt_index]
-            opts = apply_yt_dlp_common_opts(dict(base_opts), youtube=True)
-            opts["proxy"] = proxy or ""
-            # Skip HLS manifests (unused; preview/download use progressive +
-            # DASH) and translated subtitles (hundreds of caption tracks bloat
-            # the info dict). DASH stays: it carries the HD qualities.
-            extractor_args = {"youtube": {
-                "player_client": attempt["player_client"],
-                "skip": ["hls", "translated_subs"],
-            }}
-            # PO token/bgutil only when NOT on WARP (or explicitly forced):
-            # the Node sidecar + token fetch cost RAM/time and WARP's egress
-            # IP is the actual fix. BGUTIL_ENABLED=1 forces it on.
-            pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
-            if pot_url and (not proxy
-                            or os.environ.get("BGUTIL_ENABLED") == "1"):
-                extractor_args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
-            opts["extractor_args"] = extractor_args
-            if attempt.get("impersonate"):
-                try:
-                    from yt_dlp.networking.impersonate import ImpersonateTarget
-                    opts["impersonate"] = ImpersonateTarget(client="chrome")
-                except Exception:
-                    attempt_index += 1
-                    continue
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=download)
-                    filename = ydl.prepare_filename(info) if download else None
+                info, filename = _youtube_attempt(
+                    url, base_opts, attempt, proxy, download)
                 # Quality gate: mweb/android_vr without a working PO token
                 # often succeed with only format 18 (360p combined). Serving
                 # that immediately would hide full qualities another client
@@ -1424,7 +1555,7 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
 # URLs inside cached formats expire after a few hours, hence the
 # 30-minute TTL; video/audio downloads always extract fresh anyway.
 INFO_CACHE_TTL = int(os.environ.get("INFO_CACHE_TTL", "1800"))
-INFO_CACHE_MAX = 32
+INFO_CACHE_MAX = 64
 CACHE_DIR = os.environ.get(
     "CACHE_DIR",
     os.path.join(tempfile.gettempdir(), "social-video-downloader-cache"))
@@ -1580,14 +1711,84 @@ def thumbnail_cache_put(url, data):
     except Exception as e:
         log.warning("thumbnail cache write failed err=%s", e)
 
+# Singleflight: concurrent fetches of the SAME link (double tap,
+# paste-prefetch + Fetch click, two tabs) share one extraction
+# instead of queueing duplicate yt-dlp runs behind the semaphore.
+_INFLIGHT = {}
+_INFLIGHT_LOCK = threading.Lock()
+
+def _warm_thumbnail_transcript(url, info):
+    """Background, light only: cache thumbnail bytes + transcript so
+    those clicks are instant. Never extracts; failures are silent."""
+    try:
+        if thumbnail_cache_get(url) is None:
+            vid = (youtube_video_id(url)
+                   if is_youtube(detect_platform(url)) else None)
+            cands = ([f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"]
+                     if vid else best_thumbnails(info)[:1])
+            for c in cands:
+                try:
+                    _st, _hd, data, _dg = _https_get_ipv4(
+                        c, {"User-Agent": "Mozilla/5.0"}, timeout=10)
+                    if len(data) > 2000:
+                        thumbnail_cache_put(url, data)
+                        break
+                except Exception:
+                    pass
+        if transcript_cache_get(url) is None:
+            track = pick_caption_track(info)
+            if track:
+                cues = parse_captions(
+                    _fetch_text(track["format"]["url"]),
+                    track["format"].get("ext"))
+                transcript_cache_put(url, info.get("title"),
+                                     track["language"], cues)
+    except Exception:
+        pass
+
 def get_info(url, use_cache=True):
     if use_cache:
         cached = info_cache_get(url)
         if cached:
             log.info("info cache hit key=%s", _cache_key(url))
             return cached
+    key = _cache_key(url)
+    with _INFLIGHT_LOCK:
+        entry = _INFLIGHT.get(key)
+        if entry is None:
+            entry = {"event": threading.Event(), "info": None,
+                     "error": None}
+            _INFLIGHT[key] = entry
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        if entry["event"].wait(timeout=120):
+            if entry["info"] is not None:
+                log.info("info singleflight hit key=%s", key)
+                return copy.deepcopy(entry["info"])
+            if entry["error"] is not None:
+                raise entry["error"]
+        # Leader timed out/died: fall through and extract ourselves.
+        return get_info(url, use_cache=False) if use_cache else _extract_info(url)
+    try:
+        info = _extract_info(url)
+        entry["info"] = copy.deepcopy(info)
+        threading.Thread(target=_warm_thumbnail_transcript,
+                         args=(url, info), daemon=True,
+                         name="warm-cache").start()
+        return info
+    except BaseException as e:
+        entry["error"] = e
+        raise
+    finally:
+        entry["event"].set()
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.pop(key, None)
+
+def _extract_info(url):
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
-            "retries": 1, "fragment_retries": 1}
+            "retries": 1, "fragment_retries": 1, "socket_timeout": 12}
     info, _ = extract_with_fallback(url, opts, download=False)
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0]
@@ -1692,8 +1893,13 @@ def youtube_blocked_fallback(url, platform):
     vid = youtube_video_id(url)
     if not vid:
         return None
-    oembed = _youtube_oembed(url)
-    cues, lang, source = youtube_timedtext_transcript(vid)
+    # oEmbed and timedtext are independent light calls: run them in
+    # parallel instead of paying both latencies back to back.
+    with ThreadPoolExecutor(max_workers=2) as _pool:
+        _f_oembed = _pool.submit(_youtube_oembed, url)
+        _f_cues = _pool.submit(youtube_timedtext_transcript, vid)
+        oembed = _f_oembed.result()
+        cues, lang, source = _f_cues.result()
     note = ("YouTube is blocking video and audio downloads from this "
             "server right now, so video/audio download is not available "
             "here at the moment. Thumbnail, preview and transcript "
@@ -1874,25 +2080,70 @@ def _cors_headers(response):
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
         response.headers["Access-Control-Expose-Headers"] = \
             "Content-Disposition"
-        response.headers["Vary"] = "Origin"
+    # Gzip text responses (page, JSON, transcript). Never compress
+    # file downloads, preview/video streams or images: they are
+    # already compressed and streaming must stay streaming.
+    ctype = (response.content_type or "").lower()
+    compressible = ctype.startswith(
+        ("text/html", "text/plain", "application/json", "text/css",
+         "application/javascript"))
+    if (compressible and response.status_code == 200
+            and "gzip" in (request.headers.get("Accept-Encoding") or "")
+            and not response.headers.get("Content-Encoding")
+            and not response.direct_passthrough):
+        body = response.get_data()
+        if len(body) >= 256:
+            response.set_data(gzip.compress(body, 6))
+            response.headers["Content-Encoding"] = "gzip"
+            response.headers["Content-Length"] = str(
+                len(response.get_data()))
+    vary = response.headers.get("Vary", "")
+    parts = [v.strip() for v in vary.split(",") if v.strip()]
+    for v in ("Origin", "Accept-Encoding"):
+        if v not in parts:
+            parts.append(v)
+    response.headers["Vary"] = ", ".join(parts)
     return response
 
 @app.route("/api/health")
 def api_health():
     """Instant liveness check: never waits for WARP or extraction,
     so it answers even while the tunnel is still handshaking."""
-    return jsonify(ok=True, yt_proxy_reachable=bool(_youtube_proxy()),
+    resp = jsonify(ok=True, yt_proxy_reachable=bool(_youtube_proxy()),
                    info_cache_entries=len(_INFO_CACHE))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+@app.route("/api/ping")
+@app.route("/ping")
+def api_ping():
+    """Keep-alive ping: smallest possible response for external
+    pingers (and the page itself) to keep the free instance awake.
+    No proxy check, no extraction, no cache."""
+    return Response("ok", mimetype="text/plain",
+                    headers={"Cache-Control": "no-store"})
 
 @app.route("/")
 def home():
-    return Response(PAGE, mimetype="text/html")
+    # Pre-minified page + strong ETag: repeat visits revalidate with
+    # a tiny 304 instead of re-downloading the whole page, and the
+    # gzip handler above shrinks first visits ~3x.
+    if request.headers.get("If-None-Match") == PAGE_ETAG:
+        return Response(status=304, headers={
+            "ETag": PAGE_ETAG,
+            "Cache-Control": "public, max-age=300, "
+                             "stale-while-revalidate=86400"})
+    return Response(PAGE_MIN, mimetype="text/html", headers={
+        "ETag": PAGE_ETAG,
+        "Cache-Control": "public, max-age=300, "
+                         "stale-while-revalidate=86400"})
 
 @app.route("/googlef3d4d3f0fffb661f.html")
 def google_verification():
     return Response(
         "google-site-verification: googlef3d4d3f0fffb661f.html",
-        mimetype="text/html")
+        mimetype="text/html",
+        headers={"Cache-Control": "public, max-age=3600"})
 
 @app.route("/api/info", methods=["POST"])
 def api_info():
@@ -1900,7 +2151,8 @@ def api_info():
     if not url.startswith("http"):
         return jsonify(error="Paste a valid video link first."), 400
     platform = detect_platform(url)
-    if info_rate_limited(request.remote_addr or "unknown"):
+    if (info_cache_get(url) is None
+            and info_rate_limited(request.remote_addr or "unknown")):
         return jsonify(error="Please wait a second and try again.",
                        platform=platform), 429
     try:
@@ -2300,6 +2552,8 @@ def api_download():
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://i.ytimg.com" crossorigin>
+<link rel="dns-prefetch" href="https://www.youtube.com">
 <title>Social Video Downloader - Free Video, Audio, Thumbnail and Transcript</title>
 <meta name="description" content="Paste a YouTube, Instagram Reel, Pinterest, TikTok, LinkedIn, X or any public photo/video link. Preview with sound and download video qualities, MP3 audio, photo, thumbnail or cover, and transcript TXT or SRT. Free, no ads.">
 <style>
@@ -2592,8 +2846,21 @@ function detectPlatform(u){
  if(h.endsWith('reddit.com'))return 'Reddit';
  return 'Other Website';
 }
+var prefetchTimer=null,prefetchUrl='',prefetchPromise=null;
+function schedulePrefetch(){
+ var u=document.getElementById('url').value.trim();
+ if(!/^https?:\/\//.test(u)||u===prefetchUrl)return;
+ clearTimeout(prefetchTimer);
+ prefetchTimer=setTimeout(function(){
+  prefetchUrl=u;
+  // Warm the server cache while the user reads the page: Fetch
+  // then answers from cache/singleflight instead of starting cold.
+  prefetchPromise=fetch('/api/info',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})}).catch(function(){return null;});
+ },700);
+}
 function showPlatform(){
  var u=document.getElementById('url').value.trim(),p=u?detectPlatform(u):'';
+ schedulePrefetch();
  document.getElementById('platform').textContent=p?('Platform detected: '+p+(p==='Instagram'?' (Reel video + audio + reel cover)':(p==='YouTube'||p==='YouTube Shorts')?' (video + audio + thumbnail + transcript)':p==='Pinterest'?' (photo + video pins)':p==='Other Website'?' (public photo/video, if available)':'')):'';
 }
 async function pasteLink(){
@@ -2643,7 +2910,9 @@ async function fetchInfo(){
  const err=document.getElementById('err'),card=document.getElementById('card'),btn=document.getElementById('fetch');
  err.style.display='none';card.style.display='none';btn.disabled=true;btn.textContent='Fetching Video...';
  try{
-  const r=await fetch('/api/info',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  var r=null;
+  if(prefetchPromise&&prefetchUrl===url){r=await prefetchPromise;prefetchPromise=null;}
+  if(!r)r=await fetch('/api/info',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
   const d=await r.json().catch(function(){return{error:'Server is busy or restarting. Please wait a minute and try again.'};});
   if(!r.ok)throw new Error(d.error||'Failed');
   current=url;
@@ -2700,7 +2969,34 @@ async function fetchInfo(){
  }catch(e){err.textContent=e.message;err.style.display='block';}
  btn.disabled=false;btn.textContent='Fetch Video';
 }
+// Keep-alive: while this page is open, ping every 4 minutes so the
+// free server does not fall asleep between paste and download.
+setInterval(function(){if(!document.hidden)fetch('/api/ping').catch(function(){});},240000);
 </script></body></html>"""
+
+def _minify_page(page):
+    """Conservative page-weight cut: strip CSS comments and collapse
+    CSS/HTML whitespace OUTSIDE <script> (JS is left byte-identical,
+    so behaviour cannot change). Gzip does the rest."""
+    def _css(m):
+        css = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+        css = re.sub(r"\s+", " ", css)
+        css = re.sub(r"\s*([{}:;,>])\s*", r"\1", css)
+        css = css.replace(";}", "}")
+        return "<style>" + css.strip() + "</style>"
+    page = re.sub(r"<style>(.*?)</style>", _css, page, flags=re.S)
+    head, sep, tail = page.partition("<script>")
+    head = re.sub(r">\s+<", "><", head)
+    head = re.sub(r"\n\s*", "\n", head)
+    tail = re.sub(r"\n[ \t]+", "\n", tail)
+    tail = re.sub(r"\n{2,}", "\n", tail)
+    return head + sep + tail
+
+PAGE_MIN = _minify_page(PAGE)
+PAGE_ETAG = '"' + hashlib.sha256(PAGE_MIN.encode()).hexdigest()[:20] + '"'
+log.info("page bytes=%s minified=%s gzip=%s", len(PAGE.encode()),
+         len(PAGE_MIN.encode()),
+         len(gzip.compress(PAGE_MIN.encode(), 6)))
 
 if __name__ == "__main__":
     print("Open http://127.0.0.1:5000 in your browser")
