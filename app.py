@@ -258,6 +258,66 @@ def apply_yt_dlp_common_opts(opts, youtube=False):
         opts.setdefault("concurrent_fragments", 1)
     return opts
 
+# ---- YouTube-only proxy (Cloudflare WARP via wireproxy in Docker) ----
+# start.sh registers a free WARP identity with wgcf and runs wireproxy as
+# a userspace WireGuard client exposing SOCKS5 on 127.0.0.1:1080, then
+# exports YT_PROXY=socks5://127.0.0.1:1080 (see Dockerfile). Only yt-dlp
+# YouTube extraction/download uses it, so YouTube sees a Cloudflare WARP
+# egress IP instead of the host's datacenter IP. Instagram, Pinterest and
+# every other platform always go direct (proxy=""), and if the proxy is
+# down YouTube falls back to a direct connection instead of failing.
+# Honest limit: WARP egress is still a Cloudflare network IP, not a home /
+# residential IP, so YouTube may still bot-block it. No guarantee.
+_YT_PROXY_CACHE = {"url": None, "ok": False, "checked": 0.0}
+_YT_PROXY_LOCK = threading.Lock()
+
+def _mask_proxy(proxy):
+    try:
+        p = urlparse(proxy)
+        if p.scheme and p.hostname and p.port:
+            return f"{p.scheme}://{p.hostname}:{p.port}"
+    except Exception:
+        pass
+    return "<invalid>"
+
+def _youtube_proxy():
+    """YT_PROXY if set, valid and TCP-reachable (cached 30s), else None."""
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    if not proxy:
+        return None
+    parsed = urlparse(proxy)
+    if (parsed.scheme not in ("socks5", "socks5h", "http", "https")
+            or not parsed.hostname or not parsed.port):
+        log.warning("YT_PROXY invalid (%s); YouTube will go direct",
+                    _mask_proxy(proxy))
+        return None
+    now = time.time()
+    with _YT_PROXY_LOCK:
+        if (_YT_PROXY_CACHE["url"] == proxy
+                and now - _YT_PROXY_CACHE["checked"] < 30):
+            return proxy if _YT_PROXY_CACHE["ok"] else None
+    ok = False
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port),
+                                      timeout=2):
+            ok = True
+    except Exception as e:
+        log.warning("YT_PROXY %s unreachable (%s); YouTube falling back "
+                    "to direct connection", _mask_proxy(proxy), e)
+    with _YT_PROXY_LOCK:
+        _YT_PROXY_CACHE.update(url=proxy, ok=ok, checked=now)
+    return proxy if ok else None
+
+def _invalidate_youtube_proxy():
+    with _YT_PROXY_LOCK:
+        _YT_PROXY_CACHE.update(url=None, ok=False, checked=0.0)
+
+def _is_proxy_error(e):
+    low = str(e).lower()
+    return any(s in low for s in (
+        "socks", "proxyerror", "proxy error", "tunnel connection failed",
+        "failed to establish a new connection", "connection refused"))
+
 # Simple queue: at most 2 extraction/download jobs at once on this small
 # free server; extra requests wait instead of hammering platforms.
 _EXTRACT_SEMAPHORE = threading.BoundedSemaphore(2)
@@ -985,6 +1045,10 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     """extract_info with YouTube player-client fallback; other platforms once."""
     if not is_youtube(detect_platform(url)):
         opts = apply_yt_dlp_common_opts(dict(base_opts))
+        # Instagram/Pinterest/all other platforms: always direct, never
+        # through the YouTube WARP proxy ("" = no proxy in yt-dlp, and it
+        # also overrides any proxy environment variables).
+        opts["proxy"] = ""
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=download)
             filename = ydl.prepare_filename(info) if download else None
@@ -992,8 +1056,16 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     last_error = None
     invidious_tried = False
     poor_info = None  # 360p-only result kept as last resort (see below)
-    for attempt_index, attempt in enumerate(YOUTUBE_ATTEMPTS):
+    # YouTube only: WARP SOCKS5 proxy when YT_PROXY is set and reachable;
+    # None (proxy down/unset) means direct connection.
+    proxy = _youtube_proxy()
+    if proxy:
+        log.info("youtube via proxy %s", _mask_proxy(proxy))
+    attempt_index = 0
+    while attempt_index < len(YOUTUBE_ATTEMPTS):
+        attempt = YOUTUBE_ATTEMPTS[attempt_index]
         opts = apply_yt_dlp_common_opts(dict(base_opts), youtube=True)
+        opts["proxy"] = proxy or ""
         opts.setdefault("socket_timeout", 20)
         extractor_args = {"youtube": {"player_client": attempt["player_client"]}}
         pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
@@ -1006,6 +1078,7 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
                 from yt_dlp.networking.impersonate import ImpersonateTarget
                 opts["impersonate"] = ImpersonateTarget(client="chrome")
             except Exception:
+                attempt_index += 1
                 continue
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1023,14 +1096,27 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
                         poor_info = info
                     log.info("youtube client=%s only %sp, trying next client",
                              attempt["player_client"], max(heights))
+                    attempt_index += 1
                     continue
-            log.info("youtube yt-dlp OK client=%s download=%s",
-                     attempt["player_client"], download)
+            log.info("youtube yt-dlp OK client=%s download=%s via=%s",
+                     attempt["player_client"], download,
+                     _mask_proxy(proxy) if proxy else "direct")
             return info, filename
         except Exception as e:
+            if proxy and _is_proxy_error(e):
+                # WARP/wireproxy tunnel is down: drop the proxy and retry
+                # the same player client direct instead of failing.
+                log.warning("youtube proxy %s failed (%s); falling back "
+                            "to direct connection",
+                            _mask_proxy(proxy), str(e)[:220])
+                _invalidate_youtube_proxy()
+                proxy = None
+                continue
             last_error = e
-            log.warning("youtube yt-dlp FAIL client=%s err=%s",
-                        attempt["player_client"], str(e)[:220])
+            log.warning("youtube yt-dlp FAIL client=%s via=%s err=%s",
+                        attempt["player_client"],
+                        _mask_proxy(proxy) if proxy else "direct",
+                        str(e)[:220])
             if not _is_retryable_youtube_error(e):
                 raise
             # After the strongest clients fail with a bot block, try the
@@ -1044,6 +1130,7 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
                     return invidious_info(url), None
                 except Exception as inv_e:
                     log.warning("invidious fallback failed: %s", inv_e)
+            attempt_index += 1
     if not invidious_tried:
         try:
             if download:
@@ -1295,8 +1382,12 @@ def api_diag_youtube():
                             "ipv4": _LAST_HTTP_DIAG.get(host) or {
                                 "host": host, "ipv4_all": ips,
                                 "resolve_source": source}})
+    yt_proxy = _youtube_proxy()
     return jsonify(video=vid, bgutil_pot_url=bool(
         os.environ.get("BGUTIL_POT_URL")),
+        yt_proxy_configured=bool(os.environ.get("YT_PROXY", "").strip()),
+        yt_proxy_reachable=bool(yt_proxy),
+        yt_proxy=_mask_proxy(yt_proxy) if yt_proxy else None,
         yt_dlp_version=yt_dlp.version.__version__,
         js_runtimes={k: v.get("path") for k, v in js_runtimes_opt().items()},
         youtube_attempts=[a["player_client"] for a in YOUTUBE_ATTEMPTS],

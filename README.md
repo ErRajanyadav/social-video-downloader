@@ -161,3 +161,35 @@ result instead of only an error, with no YouTube API key needed:
   cannot be downloaded and is not promised.
 - Facebook and MX Player removed from the website UI, chips and supported
   list at Raj Sir's request.
+
+## Cloudflare WARP proxy for YouTube (Docker / live server)
+
+YouTube bot-blocks many datacenter IPs, so in Docker the app routes only
+yt-dlp YouTube extraction/download through a free Cloudflare WARP tunnel:
+
+- Dockerfile installs pinned, SHA-256-verified binaries: wgcf v2.3.1
+  (github.com/ViRb3/wgcf) and wireproxy v1.1.3
+  (github.com/windtf/wireproxy), amd64 and arm64.
+- start.sh registers a free WARP identity (`wgcf register --accept-tos`),
+  generates the WireGuard profile, pins the endpoint to an IPv4 address
+  (Render has no IPv6 route), and runs wireproxy, a userspace WireGuard
+  client (no TUN device or root needed), as SOCKS5 on 127.0.0.1:1080.
+  It then verifies the tunnel with Cloudflare's trace endpoint
+  (`warp=on`) and logs the result. Identity files stay in a private
+  directory with 600 permissions and are never logged or committed; on
+  Render's ephemeral filesystem a fresh identity is registered on each
+  deploy/restart.
+- app.py reads `YT_PROXY` (Docker default `socks5://127.0.0.1:1080`,
+  PySocks provides yt-dlp SOCKS support) and applies it to YouTube
+  yt-dlp attempts only. Instagram, Pinterest and all other platforms
+  always go direct. If the proxy is unreachable or a proxy error occurs,
+  YouTube falls back to a direct connection instead of failing.
+- Disable with `WARP_ENABLED=0` and `YT_PROXY=` (empty). Check live
+  status at `/api/diag/youtube` (`yt_proxy_configured`,
+  `yt_proxy_reachable`).
+
+Honest limit: WARP egress is a Cloudflare network IP, not a home or
+residential IP. It changes the egress address YouTube sees, which can
+help when the host IP is bot-blocked, but YouTube may still block WARP
+ranges; there is no guarantee. The laptop version (home IP) remains the
+most reliable YouTube route.

@@ -5,4 +5,7 @@ flask
 # when present, e.g. in Docker). curl-cffi enables Chrome impersonation.
 yt-dlp[default,curl-cffi,deno]>=2026.12.12
 bgutil-ytdlp-pot-provider==2.0.2
+# yt-dlp SOCKS5 proxy support (YouTube via Cloudflare WARP wireproxy,
+# YT_PROXY=socks5://127.0.0.1:1080 in Docker; see start.sh).
+PySocks>=1.7.1
 gunicorn
