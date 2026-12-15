@@ -1009,6 +1009,12 @@ def api_diag_youtube():
 def home():
     return Response(PAGE, mimetype="text/html")
 
+@app.route("/googlef3d4d3f0fffb661f.html")
+def google_verification():
+    return Response(
+        "google-site-verification: googlef3d4d3f0fffb661f.html",
+        mimetype="text/html")
+
 @app.route("/api/info", methods=["POST"])
 def api_info():
     url = (request.json or {}).get("url", "").strip()
@@ -1280,46 +1286,184 @@ def api_download():
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Social Video Downloader</title>
+<title>Social Video Downloader - Free Video, Audio, Thumbnail and Transcript</title>
+<meta name="description" content="Paste a YouTube, Instagram Reel, TikTok, LinkedIn, X or Facebook link. Preview with sound and download video qualities, MP3 audio, thumbnail or cover, and transcript TXT or SRT. Free, no ads.">
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:#0a0a09;color:#f2ede3}
-.wrap{max-width:1080px;margin:0 auto;padding:56px 28px 64px}
-h1{font-size:42px;line-height:1.1;letter-spacing:-.5px;margin:0 0 10px}h1 span{color:#c6f21a}
-p.sub{color:#a8a29a;margin:0 0 16px;line-height:1.65}
-.platforms{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 24px}
-.platforms span{border:1px solid #333;border-radius:999px;padding:7px 13px;font-size:13px;font-weight:600;color:#d8d2c6;background:#151512}
-.row{display:flex;gap:10px;flex-wrap:wrap}
-input{flex:1;min-width:280px;padding:19px 20px;border-radius:14px;border:1px solid #333;background:#151512;color:#f2ede3;font-size:17px;outline:none}
-input:focus{border-color:#c6f21a}
-button{padding:19px 34px;border:0;border-radius:14px;background:#c6f21a;color:#111;font-weight:700;font-size:17px;cursor:pointer;white-space:nowrap}
-button:hover{filter:brightness(1.06)}button:disabled{opacity:.55;cursor:wait}
-.card{margin-top:32px;border:1px solid #2a2a26;border-radius:20px;padding:30px;display:none;background:#121210;box-shadow:0 18px 50px rgba(0,0,0,.35)}
-.group{margin-top:22px}.group h3{font-size:13px;margin:0 0 10px;color:#a8a29a;text-transform:uppercase;letter-spacing:1.4px;font-weight:700}
-@media(max-width:640px){.wrap{padding:34px 16px 48px}h1{font-size:34px}.row button{width:100%;padding:17px 24px}input{min-width:0;width:100%;padding:17px 16px}.card{padding:18px}.btns{grid-template-columns:repeat(2,1fr)}}
-.card img{width:100%;aspect-ratio:16/9;max-height:78vh;object-fit:contain;border-radius:14px;background:#000}
-.card video{width:100%;aspect-ratio:16/9;max-height:78vh;object-fit:contain;border-radius:14px;background:#000;display:none}
-.prevlabel{color:#c6f21a;font-size:13px;font-weight:700;margin:0 0 8px;text-transform:uppercase;letter-spacing:1px}
-.card h2{font-size:20px;margin:14px 0 4px}
-.meta{color:#a8a29a;font-size:14px}
-.btns{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
-.btns a{display:flex;align-items:center;justify-content:center;text-align:center;padding:15px 10px;border-radius:12px;text-decoration:none;font-weight:700;font-size:16px;line-height:1.25;min-height:52px}
-.btns a:hover{filter:brightness(1.06)}
-.v{background:#c6f21a;color:#111}.a{background:#f2ede3;color:#111}.t{border:1px solid #c6f21a;color:#c6f21a;grid-column:1/-1}
-.err{margin-top:18px;color:#ff8a8a;display:none}
-.note{margin-top:30px;color:#8a857c;font-size:13px;line-height:1.6}
-</style></head><body><div class="wrap">
-<h1>Social Video <span>Downloader.</span></h1>
-<p class="sub">Paste a video link and the platform is detected automatically. Download video in different qualities, separate MP3 audio, thumbnail or cover image, and transcript file where captions are available. Free, unlimited downloads, no ads.</p>
-<div class="platforms"><span>YouTube</span><span>YouTube Shorts</span><span>Instagram Reels</span><span>TikTok</span><span>X (Twitter)</span><span>LinkedIn</span><span>Facebook</span><span>MX Player</span></div>
-<div class="row"><input id="url" placeholder="Paste a YouTube, Instagram Reel, TikTok, LinkedIn or MX Player link" oninput="showPlatform()">
-<button id="fetch" onclick="fetchInfo()">Fetch Video</button></div>
-<div class="meta" id="platform" style="margin-top:12px"></div>
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,Arial,sans-serif;background:#f6f7f4;color:#14201a;line-height:1.55}
+a{color:inherit}
+.wrap{max-width:1160px;margin:0 auto;padding:0 24px}
+/* Header */
+header{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.92);backdrop-filter:blur(10px);border-bottom:1px solid #e4e8df}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 0}
+.logo{display:flex;align-items:center;gap:11px;text-decoration:none;font-weight:800;font-size:18px;letter-spacing:-.3px}
+.logo-mark{width:38px;height:38px;border-radius:11px;background:#14201a;color:#c6f21a;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:800}
+.logo small{display:block;font-size:11px;font-weight:600;color:#6b776d;letter-spacing:.6px;text-transform:uppercase}
+.nav-links{display:flex;gap:26px;font-size:14.5px;font-weight:600;color:#3d4a40}
+.nav-links a{text-decoration:none}
+.nav-links a:hover{color:#0d7a3e}
+.nav-cta{background:#14201a;color:#fff!important;padding:10px 18px;border-radius:999px}
+/* Hero */
+.hero{padding:64px 0 54px;text-align:center;background:radial-gradient(720px 340px at 50% -60px,#e3f7b8 0%,rgba(227,247,184,0) 70%),linear-gradient(180deg,#fbfcfa,#f6f7f4)}
+.badge{display:inline-flex;gap:8px;align-items:center;background:#fff;border:1px solid #dfe6d8;border-radius:999px;padding:7px 15px;font-size:13px;font-weight:700;color:#0d7a3e;box-shadow:0 4px 16px rgba(20,32,26,.06)}
+.badge i{width:8px;height:8px;border-radius:50%;background:#22c55e;display:inline-block}
+h1{font-size:52px;line-height:1.08;letter-spacing:-1.2px;margin:22px auto 14px;max-width:820px}
+h1 .hl{color:#0d7a3e}
+h1 .hl2{position:relative;white-space:nowrap}
+h1 .hl2:after{content:"";position:absolute;left:0;right:0;bottom:4px;height:10px;background:#c6f21a;z-index:-1;border-radius:3px}
+.sub{color:#55645a;font-size:17.5px;max-width:720px;margin:0 auto 30px}
+/* Paste box */
+.paste-card{max-width:880px;margin:0 auto;background:#fff;border:1px solid #e2e8dc;border-radius:22px;padding:18px;box-shadow:0 24px 60px rgba(20,32,26,.10);text-align:left}
+.row{display:flex;gap:10px}
+.input-box{flex:1;display:flex;align-items:center;gap:6px;border:2px solid #e2e8dc;border-radius:15px;padding:0 8px 0 18px;background:#fbfcfa;min-width:0}
+.input-box:focus-within{border-color:#22c55e;background:#fff}
+.input-box svg{flex:none;color:#8a978d}
+input{flex:1;min-width:0;border:0;outline:none;background:transparent;font-size:16.5px;padding:19px 4px;color:#14201a;font-family:inherit}
+.paste-btn{flex:none;border:1px solid #dfe6d8;background:#fff;color:#14201a;font-weight:700;font-size:14px;padding:10px 16px;border-radius:10px;cursor:pointer;font-family:inherit}
+.paste-btn:hover{background:#f0f6e8}
+#fetch{flex:none;border:0;border-radius:15px;background:#0d7a3e;color:#fff;font-weight:800;font-size:16.5px;padding:0 36px;cursor:pointer;font-family:inherit;box-shadow:0 10px 24px rgba(13,122,62,.28)}
+#fetch:hover{background:#0a6834}
+#fetch:disabled{opacity:.6;cursor:wait}
+.platforms{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:20px auto 0;max-width:880px}
+.platforms span{border:1px solid #dfe6d8;border-radius:999px;padding:7px 14px;font-size:13px;font-weight:700;color:#3d4a40;background:#fff}
+#platform:empty{display:none}
+#platform{margin-top:14px;text-align:center;color:#0d7a3e;font-weight:700;font-size:14.5px;min-height:22px}
+.err{max-width:880px;margin:14px auto 0;color:#b3261e;background:#fdecea;border:1px solid #f5c6c2;border-radius:14px;padding:14px 18px;display:none;font-size:15px;text-align:left}
+.trust{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:26px;color:#55645a;font-size:14px;font-weight:600}
+.trust span{display:inline-flex;align-items:center;gap:7px}
+.trust b{color:#0d7a3e}
+/* Result card */
+.card{max-width:1080px;margin:34px auto 0;border:1px solid #e2e8dc;border-radius:24px;padding:28px;display:none;background:#fff;box-shadow:0 24px 60px rgba(20,32,26,.10);text-align:left}
+.result-grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:30px;align-items:start}
+.preview-side{position:sticky;top:92px}
+.prevlabel{color:#0d7a3e;font-size:12.5px;font-weight:800;margin:0 0 10px;text-transform:uppercase;letter-spacing:1.3px}
+.card img{width:100%;aspect-ratio:16/9;max-height:70vh;object-fit:contain;border-radius:16px;background:#0c120e}
+.card video{width:100%;aspect-ratio:16/9;max-height:70vh;object-fit:contain;border-radius:16px;background:#0c120e;display:none}
+.card h2{font-size:21px;line-height:1.35;margin:16px 0 5px;letter-spacing:-.3px}
+.meta{color:#6b776d;font-size:14px}
+.group{margin-top:20px}
+.group:first-child{margin-top:0}
+.group h3{font-size:12.5px;margin:0 0 10px;color:#6b776d;text-transform:uppercase;letter-spacing:1.4px;font-weight:800}
+.btns{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px}
+.btns a{display:flex;align-items:center;justify-content:center;text-align:center;padding:14px 10px;border-radius:12px;text-decoration:none;font-weight:800;font-size:15.5px;line-height:1.25;min-height:52px;transition:transform .12s,filter .12s}
+.btns a:hover{filter:brightness(1.05);transform:translateY(-1px)}
+.v{background:#0d7a3e;color:#fff}
+.a{background:#14201a;color:#fff}
+.t{border:2px solid #0d7a3e;color:#0d7a3e;grid-column:1/-1;background:#f2fbf4}
+#transcriptMeta{margin-bottom:10px}
+/* Sections */
+section{padding:64px 0 8px}
+.sec-head{text-align:center;max-width:680px;margin:0 auto 36px}
+.sec-head .kicker{color:#0d7a3e;font-weight:800;font-size:12.5px;letter-spacing:1.6px;text-transform:uppercase}
+.sec-head h2{font-size:34px;letter-spacing:-.7px;margin:10px 0 10px;line-height:1.15}
+.sec-head p{color:#55645a;margin:0;font-size:16px}
+.features{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.feature{background:#fff;border:1px solid #e4e8df;border-radius:20px;padding:26px;box-shadow:0 8px 26px rgba(20,32,26,.05)}
+.feature .icon{width:48px;height:48px;border-radius:14px;background:#eaf7dc;color:#0d7a3e;display:flex;align-items:center;justify-content:center;margin-bottom:16px}
+.feature h3{margin:0 0 8px;font-size:17.5px}
+.feature p{margin:0;color:#55645a;font-size:14.5px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.step{background:#14201a;color:#eef3ec;border-radius:20px;padding:28px;position:relative;overflow:hidden}
+.step .num{font-size:46px;font-weight:800;color:#c6f21a;line-height:1;margin-bottom:14px}
+.step h3{margin:0 0 8px;font-size:17.5px;color:#fff}
+.step p{margin:0;color:#b9c4ba;font-size:14.5px}
+.supported{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.supported div{background:#fff;border:1px solid #e4e8df;border-radius:16px;padding:20px;text-align:center}
+.supported b{display:block;font-size:16px;margin-bottom:4px}
+.supported span{color:#6b776d;font-size:13px}
+.faq{max-width:820px;margin:0 auto}
+.faq details{background:#fff;border:1px solid #e4e8df;border-radius:16px;padding:18px 22px;margin-bottom:12px}
+.faq summary{font-weight:800;cursor:pointer;font-size:16px;list-style:none}
+.faq summary::-webkit-details-marker{display:none}
+.faq summary:after{content:"+";float:right;color:#0d7a3e;font-size:20px;line-height:1}
+.faq details[open] summary:after{content:"-"}
+.faq p{color:#55645a;margin:12px 0 2px;font-size:15px}
+.note{max-width:820px;margin:34px auto 0;color:#8a978d;font-size:13px;line-height:1.65;text-align:center}
+footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
+.foot{display:flex;justify-content:space-between;gap:28px;flex-wrap:wrap}
+.foot .logo{color:#fff}
+.foot p{max-width:420px;font-size:14px;margin:12px 0 0}
+.foot-links{display:flex;gap:44px;font-size:14px}
+.foot-links b{color:#fff;display:block;margin-bottom:10px}
+.foot-links a{display:block;text-decoration:none;margin-bottom:8px}
+.foot-links a:hover{color:#c6f21a}
+.copy{border-top:1px solid #2a3830;margin-top:32px;padding-top:20px;font-size:13px;color:#8a978d;display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap}
+@media(max-width:900px){
+ .features{grid-template-columns:repeat(2,1fr)}
+ .supported{grid-template-columns:repeat(2,1fr)}
+ .result-grid{grid-template-columns:1fr}
+ .preview-side{position:static}
+}
+@media(max-width:640px){
+ .wrap{padding:0 16px}
+ .nav-links a:not(.nav-cta){display:none}
+ .logo{font-size:15px;white-space:nowrap}
+ .logo small{font-size:9.5px}
+ .nav-cta{white-space:nowrap;padding:9px 14px;font-size:13.5px}
+ .hero{padding:40px 0 42px}
+ h1{font-size:34px;letter-spacing:-.7px}
+ .sub{font-size:15.5px}
+ .paste-card{padding:14px;border-radius:18px}
+ .row{flex-direction:column}
+ .input-box{padding-left:14px}
+ input{padding:16px 4px;font-size:15.5px}
+ #fetch{padding:17px 24px;width:100%}
+ .card{padding:18px;border-radius:18px}
+ .btns{grid-template-columns:repeat(2,1fr)}
+ .features,.steps{grid-template-columns:1fr}
+ section{padding:46px 0 4px}
+ .sec-head h2{font-size:27px}
+}
+</style></head><body>
+<header><div class="wrap nav">
+<a class="logo" href="#top"><span class="logo-mark">S</span><span>Social Video Downloader<small>Free - No Ads</small></span></a>
+<nav class="nav-links">
+<a href="#features">Features</a>
+<a href="#how">How It Works</a>
+<a href="#platforms">Platforms</a>
+<a href="#faq">FAQ</a>
+<a class="nav-cta" href="#top">Download Now</a>
+</nav>
+</div></header>
+
+<div class="hero" id="top"><div class="wrap">
+<span class="badge"><i></i> Free, unlimited downloads, no ads</span>
+<h1>Download Videos, Audio, Thumbnail and <span class="hl">Transcript</span> in <span class="hl2">One Click</span></h1>
+<p class="sub">Paste a YouTube, Instagram Reel, TikTok, LinkedIn, X or Facebook link. The platform is detected automatically, preview plays with sound, and you choose the quality you want.</p>
+
+<div class="paste-card">
+<div class="row">
+<div class="input-box">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+<input id="url" placeholder="Paste your video link here" oninput="showPlatform()" onkeydown="if(event.key==='Enter')fetchInfo()">
+<button class="paste-btn" type="button" onclick="pasteLink()">Paste</button>
+</div>
+<button id="fetch" onclick="fetchInfo()">Fetch Video</button>
+</div>
+<div id="platform"></div>
+</div>
 <div class="err" id="err"></div>
+
+<div class="platforms">
+<span>YouTube</span><span>YouTube Shorts</span><span>Instagram Reels</span><span>TikTok</span><span>X (Twitter)</span><span>LinkedIn</span><span>Facebook</span><span>MX Player</span>
+</div>
+<div class="trust">
+<span><b>&#10003;</b> No sign up</span>
+<span><b>&#10003;</b> No ads, no paywall</span>
+<span><b>&#10003;</b> Works on mobile and laptop</span>
+<span><b>&#10003;</b> Preview with sound</span>
+</div>
+
 <div class="card" id="card">
+<div class="result-grid">
+<div class="preview-side">
 <div class="prevlabel" id="prevlabel">Preview</div>
 <video id="preview" controls playsinline preload="metadata"></video>
 <img id="thumb" alt="Video Thumbnail">
 <h2 id="title"></h2><div class="meta" id="meta"></div>
+</div>
+<div>
 <div class="group"><h3 id="videoGroupTitle">Video Quality</h3>
 <div class="btns" id="videoBtns"></div></div>
 <div class="group"><h3 id="audioGroupTitle">Audio Quality</h3>
@@ -1332,14 +1476,92 @@ button:hover{filter:brightness(1.06)}button:disabled{opacity:.55;cursor:wait}
 <div class="group"><h3 id="coverGroupTitle">Cover</h3>
 <div class="btns"><a class="t" id="dlThumb" href="#">Download Thumbnail</a></div></div>
 <div class="group"><h3>Transcript</h3>
-<div class="meta" id="transcriptMeta" style="margin-bottom:10px"></div>
+<div class="meta" id="transcriptMeta"></div>
 <div class="btns">
 <a class="a" id="dlTranscriptTxt" href="#">Download Transcript TXT</a>
 <a class="a" id="dlTranscriptSrt" href="#">Download Transcript SRT</a>
 </div></div>
 </div>
+</div>
+</div>
+</div></div>
+
+<section id="features"><div class="wrap">
+<div class="sec-head"><div class="kicker">Features</div>
+<h2>Everything from one link</h2>
+<p>One paste gives you the video, the sound, the cover image and the words of the video, each as a separate clean file.</p></div>
+<div class="features">
+<div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3" fill="currentColor" stroke="none"/></svg></div>
+<h3>Video in Every Quality</h3><p>Best Quality or pick your size, from low data-saving quality up to full HD and above where the video offers it. Sound is merged in.</p></div>
+<div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>
+<h3>Separate MP3 Audio</h3><p>Only the voice or music, as MP3 in 320, 192, 128 or 64 kbps. Perfect for songs, lectures and reel audio.</p></div>
+<div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div>
+<h3>Thumbnail and Reel Cover</h3><p>YouTube thumbnail in highest quality, or the Instagram reel cover image, as a clean JPG file.</p></div>
+<div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8"/></svg></div>
+<h3>Transcript File</h3><p>Download the words of the video as plain TXT, or SRT with timestamps, wherever subtitles or auto captions exist.</p></div>
+<div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg></div>
+<h3>Preview With Sound</h3><p>Watch and hear the video right here before downloading, so you always save the right file.</p></div>
+<div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></div>
+<h3>Auto Platform Detection</h3><p>Paste any supported link and the site recognises YouTube, Shorts, Instagram, TikTok, LinkedIn, X, Facebook or MX Player by itself.</p></div>
+</div>
+</div></section>
+
+<section id="how"><div class="wrap">
+<div class="sec-head"><div class="kicker">How It Works</div>
+<h2>Download in 3 simple steps</h2>
+<p>No account, no software to install. It works in your phone or laptop browser.</p></div>
+<div class="steps">
+<div class="step"><div class="num">1</div><h3>Copy the link</h3><p>Open the video or reel, tap Share, then Copy Link.</p></div>
+<div class="step"><div class="num">2</div><h3>Paste and fetch</h3><p>Paste the link in the box above and press Fetch Video. Preview, qualities and options appear.</p></div>
+<div class="step"><div class="num">3</div><h3>Choose and download</h3><p>Pick video quality, MP3 audio, thumbnail or transcript. Your file starts downloading.</p></div>
+</div>
+</div></section>
+
+<section id="platforms"><div class="wrap">
+<div class="sec-head"><div class="kicker">Supported Platforms</div>
+<h2>One downloader for your apps</h2>
+<p>Public videos and reels work best. Private, login-only and DRM-protected content cannot be downloaded.</p></div>
+<div class="supported">
+<div><b>YouTube</b><span>Video, MP3, thumbnail, transcript</span></div>
+<div><b>YouTube Shorts</b><span>Video, MP3, thumbnail, transcript</span></div>
+<div><b>Instagram Reels</b><span>Reel video, MP3, reel cover</span></div>
+<div><b>TikTok</b><span>Video, MP3, cover</span></div>
+<div><b>LinkedIn</b><span>Public video, MP3, cover</span></div>
+<div><b>X (Twitter)</b><span>Video, MP3, cover</span></div>
+<div><b>Facebook</b><span>Public video, MP3, cover</span></div>
+<div><b>MX Player</b><span>Detected, DRM videos blocked</span></div>
+</div>
+</div></section>
+
+<section id="faq"><div class="wrap">
+<div class="sec-head"><div class="kicker">FAQ</div>
+<h2>Common questions</h2></div>
+<div class="faq">
+<details><summary>Is this downloader really free?</summary><p>Yes. Downloads are free and unlimited, with no ads, no paywall and no sign up.</p></details>
+<details><summary>How do I download only the audio?</summary><p>Paste the link, press Fetch Video, then choose MP3 320, 192, 128 or 64 kbps under Audio Quality. 320 kbps is the clearest sound, 64 kbps is the smallest file.</p></details>
+<details><summary>How do I get the transcript of a video?</summary><p>After fetching, use Download Transcript TXT for plain text or SRT for subtitles with timestamps. Transcript works when the video has subtitles or automatic captions, which many YouTube videos have.</p></details>
+<details><summary>Why did my link not work?</summary><p>Private videos, age-restricted videos, login-only posts and DRM-protected videos, like most MX Player content, cannot be downloaded. Try a public link, and check the link is copied fully.</p></details>
+<details><summary>Does it work on my phone?</summary><p>Yes. Open this page in your phone browser, paste the link, and download. No app installation is needed.</p></details>
+<details><summary>What should I download?</summary><p>Download only your own videos or content you have permission to download. Respect the creator and the platform rules.</p></details>
+</div>
 <p class="note">Note: Download only your own videos or content you have permission to download. Private, age-restricted, login-only and DRM-protected videos cannot be downloaded. MX Player videos are usually DRM-protected, and LinkedIn or Instagram may ask for login on some videos. Large videos take time, please wait after clicking download.</p>
-</div><script>
+</div></section>
+
+<footer><div class="wrap">
+<div class="foot">
+<div>
+<a class="logo" href="#top"><span class="logo-mark">S</span><span>Social Video Downloader</span></a>
+<p>Free video, MP3 audio, thumbnail and transcript downloader for YouTube, Instagram Reels, TikTok, LinkedIn, X and Facebook links.</p>
+</div>
+<div class="foot-links">
+<div><b>Site</b><a href="#features">Features</a><a href="#how">How It Works</a><a href="#platforms">Platforms</a><a href="#faq">FAQ</a></div>
+<div><b>Download</b><a href="#top">Video Quality</a><a href="#top">MP3 Audio</a><a href="#top">Thumbnail</a><a href="#top">Transcript</a></div>
+</div>
+</div>
+<div class="copy"><span>Social Video Downloader</span><span>Free, unlimited, no ads. Download only content you own or have permission for.</span></div>
+</div></footer>
+
+<script>
 let current="";
 function detectPlatform(u){
  try{var x=new URL(u),h=x.hostname.toLowerCase();}catch(e){return "";}
@@ -1354,7 +1576,13 @@ function detectPlatform(u){
 }
 function showPlatform(){
  var u=document.getElementById('url').value.trim(),p=u?detectPlatform(u):'';
- document.getElementById('platform').textContent=p?('Platform detected: '+p+(p==='Instagram'?' (Reel video + audio + reel cover)':(p==='YouTube'||p==='YouTube Shorts')?' (video + audio + thumbnail)':p==='MX Player'?' (DRM or login videos cannot be downloaded)':'')):'';
+ document.getElementById('platform').textContent=p?('Platform detected: '+p+(p==='Instagram'?' (Reel video + audio + reel cover)':(p==='YouTube'||p==='YouTube Shorts')?' (video + audio + thumbnail + transcript)':p==='MX Player'?' (DRM or login videos cannot be downloaded)':'')):'';
+}
+async function pasteLink(){
+ try{
+  var t=await navigator.clipboard.readText();
+  if(t){document.getElementById('url').value=t.trim();showPlatform();}
+ }catch(e){document.getElementById('url').focus();}
 }
 async function fetchInfo(){
  const url=document.getElementById('url').value.trim();
@@ -1371,7 +1599,7 @@ async function fetchInfo(){
   var img=document.getElementById('thumb'),vid=document.getElementById('preview');
   img.src=cover;img.style.display='block';
   vid.pause();vid.removeAttribute('src');vid.style.display='none';vid.poster=cover;
-  document.getElementById('prevlabel').textContent=(ig?'Reel Preview':'Video Preview')+(d.preview_label?' · '+d.preview_label.replace(' preview',''):'');
+  document.getElementById('prevlabel').textContent=(ig?'Reel Preview':'Video Preview')+(d.preview_label?' - '+d.preview_label.replace(' preview',''):'');
   if(d.preview_url){
     vid.muted=false;vid.volume=1;vid.src=d.preview_url;vid.style.display='block';img.style.display='none';
     vid.onerror=function(){vid.style.display='none';img.style.display='block';};
@@ -1401,6 +1629,7 @@ async function fetchInfo(){
     tt.style.opacity='.45';tt.style.pointerEvents='none';ts.style.opacity='.45';ts.style.pointerEvents='none';
   }
   card.style.display='block';
+  card.scrollIntoView({behavior:'smooth',block:'nearest'});
  }catch(e){err.textContent=e.message;err.style.display='block';}
  btn.disabled=false;btn.textContent='Fetch Video';
 }

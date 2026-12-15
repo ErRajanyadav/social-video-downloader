@@ -93,3 +93,13 @@ laptop version.
 Windows: if `run.bat` ever showed `ModuleNotFoundError: No module named
 'flask'`, use the latest zip. run.bat now finds py/python, recreates a broken
 venv, and always installs requirements when Flask/yt-dlp are missing.
+
+## Website design (15 Dec 2026)
+
+Professional downloader-site layout: sticky header with navigation, clean
+hero with a big paste box (Paste button + Fetch Video, Enter key works),
+platform chips, trust points, then Features, How It Works (3 steps),
+Supported Platforms, FAQ and footer sections. After Fetch, the result card
+shows preview with sound on the left and Video Quality, Audio Quality,
+Thumbnail/Cover and Transcript download groups on the right (stacked on
+mobile). Original design and text, mobile responsive.
