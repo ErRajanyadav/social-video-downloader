@@ -212,6 +212,32 @@ def transcript_srt(cues):
     return "\n".join(out)
 
 app = Flask(__name__)
+
+# CORS: allow the GitHub Pages frontend (separate origin) to call this API.
+# Same-origin Render traffic is unaffected.
+CORS_ORIGIN = "https://errajanyadav.github.io"
+
+
+@app.before_request
+def _cors_preflight():
+    if request.method == "OPTIONS" and request.headers.get("Origin") == CORS_ORIGIN:
+        return Response(status=204)
+
+
+@app.after_request
+def _cors_headers(response):
+    if request.headers.get("Origin") == CORS_ORIGIN:
+        response.headers["Access-Control-Allow-Origin"] = CORS_ORIGIN
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Vary"] = "Origin"
+    return response
+
+
+@app.route("/api/health")
+def api_health():
+    return jsonify({"ok": True, "service": "social-video-downloader"})
+
 logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                     format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("downloader")
