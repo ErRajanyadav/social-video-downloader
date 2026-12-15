@@ -1,4 +1,5 @@
-import base64, gzip, html, http.client, json, logging, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import base64, copy, gzip, hashlib, html, http.client, json, logging, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote, urlparse
 from flask import Flask, request, jsonify, send_file, Response
@@ -212,32 +213,6 @@ def transcript_srt(cues):
     return "\n".join(out)
 
 app = Flask(__name__)
-
-# CORS: allow the GitHub Pages frontend (separate origin) to call this API.
-# Same-origin Render traffic is unaffected.
-CORS_ORIGIN = "https://errajanyadav.github.io"
-
-
-@app.before_request
-def _cors_preflight():
-    if request.method == "OPTIONS" and request.headers.get("Origin") == CORS_ORIGIN:
-        return Response(status=204)
-
-
-@app.after_request
-def _cors_headers(response):
-    if request.headers.get("Origin") == CORS_ORIGIN:
-        response.headers["Access-Control-Allow-Origin"] = CORS_ORIGIN
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        response.headers["Vary"] = "Origin"
-    return response
-
-
-@app.route("/api/health")
-def api_health():
-    return jsonify({"ok": True, "service": "social-video-downloader"})
-
 logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                     format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("downloader")
@@ -350,8 +325,17 @@ def _mask_proxy(proxy):
         pass
     return "<invalid>"
 
-def _youtube_proxy():
-    """YT_PROXY if set, valid and TCP-reachable (cached 30s), else None."""
+def _youtube_proxy(wait_seconds=0):
+    """YT_PROXY if set, valid and TCP-reachable (cached 30s), else None.
+
+    start.sh now launches WARP in the BACKGROUND and execs gunicorn
+    immediately, so the port opens at once (no Render 502 gap while
+    the WARP handshake runs). The first YouTube extraction may
+    therefore arrive before wireproxy is listening: with
+    wait_seconds > 0 it polls briefly for the tunnel instead of
+    instantly falling back to the bot-blocked direct IP. Light
+    requests (page, health, cached thumbnail/transcript) never wait.
+    """
     proxy = os.environ.get("YT_PROXY", "").strip()
     if not proxy:
         return None
@@ -361,22 +345,36 @@ def _youtube_proxy():
         log.warning("YT_PROXY invalid (%s); YouTube will go direct",
                     _mask_proxy(proxy))
         return None
-    now = time.time()
-    with _YT_PROXY_LOCK:
-        if (_YT_PROXY_CACHE["url"] == proxy
-                and now - _YT_PROXY_CACHE["checked"] < 30):
-            return proxy if _YT_PROXY_CACHE["ok"] else None
-    ok = False
-    try:
-        with socket.create_connection((parsed.hostname, parsed.port),
-                                      timeout=2):
-            ok = True
-    except Exception as e:
-        log.warning("YT_PROXY %s unreachable (%s); YouTube falling back "
-                    "to direct connection", _mask_proxy(proxy), e)
-    with _YT_PROXY_LOCK:
-        _YT_PROXY_CACHE.update(url=proxy, ok=ok, checked=now)
-    return proxy if ok else None
+    deadline = time.time() + max(0, wait_seconds)
+    while True:
+        now = time.time()
+        with _YT_PROXY_LOCK:
+            if (_YT_PROXY_CACHE["url"] == proxy
+                    and now - _YT_PROXY_CACHE["checked"] < 30):
+                if _YT_PROXY_CACHE["ok"]:
+                    return proxy
+                if now >= deadline:
+                    return None
+                # Negative cache from before WARP finished starting:
+                # do not trust it while we are willing to wait.
+                _YT_PROXY_CACHE.update(url=None, ok=False, checked=0.0)
+        ok = False
+        try:
+            with socket.create_connection((parsed.hostname, parsed.port),
+                                          timeout=2):
+                ok = True
+        except Exception as e:
+            if now >= deadline:
+                log.warning("YT_PROXY %s unreachable (%s); YouTube falling "
+                            "back to direct connection",
+                            _mask_proxy(proxy), e)
+        with _YT_PROXY_LOCK:
+            _YT_PROXY_CACHE.update(url=proxy, ok=ok, checked=time.time())
+        if ok:
+            return proxy
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.5)
 
 def _invalidate_youtube_proxy():
     with _YT_PROXY_LOCK:
@@ -550,7 +548,7 @@ def _rotate_warp_identity():
                         proc.returncode)
             return False
     _invalidate_youtube_proxy()
-    return _youtube_proxy() is not None
+    return _youtube_proxy(wait_seconds=10) is not None
 
 
 # ---- YouTube fallback via public Invidious instances ----
@@ -1298,8 +1296,10 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     invidious_tried = False
     poor_info = None  # 360p-only result kept as last resort (see below)
     # YouTube only: WARP SOCKS5 proxy when YT_PROXY is set and reachable;
-    # None (proxy down/unset) means direct connection.
-    proxy = _youtube_proxy()
+    # None (proxy down/unset) means direct connection. Wait up to 25s:
+    # WARP starts in the background now, so on a fresh instance the
+    # tunnel may still be handshaking when the first fetch arrives.
+    proxy = _youtube_proxy(wait_seconds=25)
     if proxy:
         log.info("youtube via proxy %s", _mask_proxy(proxy))
     attempts = YOUTUBE_ATTEMPTS_WARP if proxy else YOUTUBE_ATTEMPTS
@@ -1410,12 +1410,188 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     raise last_error
 
 
-def get_info(url):
+# ---- Info / transcript / thumbnail cache (memory + disk) ----
+# Clicking Thumbnail or Transcript used to re-run the full yt-dlp
+# extraction (JS engine, player clients, the 1-wide semaphore) even
+# though Fetch had just extracted the same video seconds earlier.
+# On Render free that heavy repeat, right after a download, is what
+# tipped the instance into a restart and the user saw Render's 502
+# page. Now Fetch caches a slim info dict (title, formats, caption
+# tracks, thumbnail URLs) keyed by video id / URL hash, in memory
+# and as JSON on disk (survives a worker restart). Thumbnail bytes
+# and finished transcript TXT/SRT are cached the same way, so those
+# clicks are served instantly with no extraction at all. Stream
+# URLs inside cached formats expire after a few hours, hence the
+# 30-minute TTL; video/audio downloads always extract fresh anyway.
+INFO_CACHE_TTL = int(os.environ.get("INFO_CACHE_TTL", "1800"))
+INFO_CACHE_MAX = 32
+CACHE_DIR = os.environ.get(
+    "CACHE_DIR",
+    os.path.join(tempfile.gettempdir(), "social-video-downloader-cache"))
+try:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+except Exception:
+    pass
+_INFO_CACHE = OrderedDict()       # key -> (saved_at, slim_info)
+_TRANSCRIPT_CACHE = OrderedDict()  # key -> (saved_at, dict)
+_CACHE_LOCK = threading.Lock()
+
+def _cache_key(url):
+    vid = youtube_video_id(url) if is_youtube(detect_platform(url)) else None
+    if vid:
+        return "yt:" + vid
+    return "url:" + hashlib.sha1(url.strip().encode("utf-8")).hexdigest()
+
+def _cache_path(key, suffix):
+    name = hashlib.sha1(key.encode("utf-8")).hexdigest() + suffix
+    return os.path.join(CACHE_DIR, name)
+
+def _prune_cache_dir():
+    try:
+        files = [(os.path.getmtime(os.path.join(CACHE_DIR, f)),
+                  os.path.join(CACHE_DIR, f))
+                 for f in os.listdir(CACHE_DIR)]
+    except Exception:
+        return
+    now = time.time()
+    files.sort()
+    for mtime, path in files:
+        if now - mtime > INFO_CACHE_TTL * 2 or len(files) > 96:
+            try:
+                os.remove(path)
+                files.remove((mtime, path))
+            except Exception:
+                pass
+
+def _slim_captions(tracks):
+    slim, others = {}, 0
+    for lang, formats in (tracks or {}).items():
+        usable = [{"url": f["url"], "ext": f.get("ext")}
+                  for f in (formats or []) if f.get("url")]
+        if not usable:
+            continue
+        if _lang_rank(lang) < 2:
+            slim[lang] = usable[:3]
+        elif others < 3:
+            slim[lang] = usable[:3]
+            others += 1
+    return slim
+
+def _slim_info(info):
+    fmt_keys = ("format_id", "ext", "url", "width", "height", "vcodec",
+                "acodec", "protocol", "tbr", "abr", "filesize",
+                "filesize_approx")
+    return {
+        "id": info.get("id"), "title": info.get("title"),
+        "uploader": info.get("uploader"), "channel": info.get("channel"),
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "thumbnails": [{"url": t["url"], "width": t.get("width"),
+                        "height": t.get("height")}
+                       for t in (info.get("thumbnails") or [])
+                       if t.get("url")][:8],
+        "formats": [{k: f.get(k) for k in fmt_keys}
+                    for f in (info.get("formats") or []) if f.get("url")],
+        "subtitles": _slim_captions(info.get("subtitles")),
+        "automatic_captions": _slim_captions(info.get("automatic_captions")),
+        "extractor_key": info.get("extractor_key"),
+        "_media_type": info.get("_media_type"),
+        "_photo_url": info.get("_photo_url"),
+        "_invidious_base": info.get("_invidious_base"),
+    }
+
+def _cache_put(cache, key, value, suffix):
+    with _CACHE_LOCK:
+        cache[key] = (time.time(), copy.deepcopy(value))
+        cache.move_to_end(key)
+        while len(cache) > INFO_CACHE_MAX:
+            cache.popitem(last=False)
+    try:
+        path = _cache_path(key, suffix)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"saved": time.time(), "value": value}, fh)
+        os.replace(tmp, path)
+        _prune_cache_dir()
+    except Exception as e:
+        log.warning("cache write failed key=%s err=%s", key, e)
+
+def _cache_get(cache, key, suffix):
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+        if hit and now - hit[0] < INFO_CACHE_TTL:
+            cache.move_to_end(key)
+            return copy.deepcopy(hit[1])
+        if hit:
+            cache.pop(key, None)
+    try:
+        with open(_cache_path(key, suffix), encoding="utf-8") as fh:
+            disk = json.load(fh)
+        if now - float(disk.get("saved") or 0) < INFO_CACHE_TTL:
+            with _CACHE_LOCK:
+                cache[key] = (float(disk["saved"]), disk["value"])
+                while len(cache) > INFO_CACHE_MAX:
+                    cache.popitem(last=False)
+            return copy.deepcopy(disk["value"])
+    except Exception:
+        pass
+    return None
+
+def info_cache_get(url):
+    return _cache_get(_INFO_CACHE, _cache_key(url), ".info.json")
+
+def info_cache_put(url, info):
+    if info:
+        _cache_put(_INFO_CACHE, _cache_key(url), _slim_info(info),
+                   ".info.json")
+
+def transcript_cache_get(url):
+    return _cache_get(_TRANSCRIPT_CACHE, _cache_key(url),
+                      ".transcript.json")
+
+def transcript_cache_put(url, title, language, cues):
+    if cues:
+        _cache_put(_TRANSCRIPT_CACHE, _cache_key(url), {
+            "title": title, "language": language,
+            "txt": transcript_txt(cues), "srt": transcript_srt(cues)},
+            ".transcript.json")
+
+def thumbnail_cache_get(url):
+    try:
+        path = _cache_path(_cache_key(url), ".thumb.jpg")
+        if time.time() - os.path.getmtime(path) < INFO_CACHE_TTL:
+            with open(path, "rb") as fh:
+                data = fh.read()
+            return data if len(data) > 2000 else None
+    except Exception:
+        pass
+    return None
+
+def thumbnail_cache_put(url, data):
+    if not data or len(data) > 5 * 1024 * 1024:
+        return
+    try:
+        path = _cache_path(_cache_key(url), ".thumb.jpg")
+        with open(path + ".tmp", "wb") as fh:
+            fh.write(data)
+        os.replace(path + ".tmp", path)
+        _prune_cache_dir()
+    except Exception as e:
+        log.warning("thumbnail cache write failed err=%s", e)
+
+def get_info(url, use_cache=True):
+    if use_cache:
+        cached = info_cache_get(url)
+        if cached:
+            log.info("info cache hit key=%s", _cache_key(url))
+            return cached
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
             "retries": 1, "fragment_retries": 1}
     info, _ = extract_with_fallback(url, opts, download=False)
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0]
+    info_cache_put(url, info)
     return info
 
 
@@ -1543,6 +1719,7 @@ def youtube_blocked_fallback(url, platform):
         "transcript_language": lang,
         "transcript_source": source,
         "_fallback": "youtube-oembed-timedtext",
+        "_transcript_cues": cues,
     }
 
 
@@ -1685,6 +1862,28 @@ def api_diag_youtube():
              "otherwise fail Errno 101)",
         results=results)
 
+# GitHub Pages frontend (https://errajanyadav.github.io/social-video-downloader/)
+# calls this Render backend cross-origin; allow that one origin only.
+_CORS_ORIGIN = "https://errajanyadav.github.io"
+
+@app.after_request
+def _cors_headers(response):
+    if request.headers.get("Origin") == _CORS_ORIGIN:
+        response.headers["Access-Control-Allow-Origin"] = _CORS_ORIGIN
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Expose-Headers"] = \
+            "Content-Disposition"
+        response.headers["Vary"] = "Origin"
+    return response
+
+@app.route("/api/health")
+def api_health():
+    """Instant liveness check: never waits for WARP or extraction,
+    so it answers even while the tunnel is still handshaking."""
+    return jsonify(ok=True, yt_proxy_reachable=bool(_youtube_proxy()),
+                   info_cache_entries=len(_INFO_CACHE))
+
 @app.route("/")
 def home():
     return Response(PAGE, mimetype="text/html")
@@ -1715,9 +1914,16 @@ def api_info():
                 return jsonify(error=clean_error(e, url), platform=platform), 400
             log.info("generic media fallback platform=%s type=%s",
                      platform, info.get("_media_type"))
+            info_cache_put(url, info)
         elif is_youtube(platform):
             fb = youtube_blocked_fallback(url, platform)
             if fb:
+                # Cache what the fallback already fetched so the
+                # Thumbnail/Transcript clicks need no extraction.
+                info_cache_put(url, fb)
+                transcript_cache_put(url, fb.get("title"),
+                                     fb.get("transcript_language"),
+                                     fb.get("_transcript_cues"))
                 log.warning("youtube blocked fallback served vid=%s", fb["id"])
                 return jsonify(**{k: v for k, v in fb.items()
                                   if not k.startswith("_")})
@@ -1895,33 +2101,62 @@ def api_download():
         fmt = request.args.get("format", "txt").lower()
         if fmt not in ("txt", "srt"):
             fmt = "txt"
-        try:
-            info = get_info(url)
-        except BusyError as e:
-            return _json_error(str(e), 503, platform)
-        except Exception as e:
-            if is_youtube(platform) and youtube_video_id(url):
-                vid = youtube_video_id(url)
-                cues, lang, _src = youtube_timedtext_transcript(vid)
-                if cues:
-                    content = (transcript_srt(cues) if fmt == "srt"
-                               else transcript_txt(cues))
-                    oembed = _youtube_oembed(url)
-                    title = re.sub(r"[\\/:*?\"<>|]+", " ",
-                                   oembed.get("title") or "video")
-                    title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
-                    fname = f"{title} transcript ({lang}).{fmt}"
-                    return Response(
-                        content, mimetype="text/plain; charset=utf-8",
-                        headers={"Content-Disposition":
-                                 f"attachment; filename*=UTF-8''{quote(fname)}"})
-                return _json_error(
-                    "No transcript or captions are available for this "
-                    "video. Transcript works when the video has "
-                    "subtitles or automatic captions.", 404)
-            return _json_error(clean_error(e, url), 400, platform)
+
+        def _transcript_response(content, title, lang):
+            title = re.sub(r"[\\/:*?\"<>|]+", " ", title or "video")
+            title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
+            fname = f"{title} transcript ({lang}).{fmt}"
+            return Response(content, mimetype="text/plain; charset=utf-8",
+                            headers={"Content-Disposition":
+                                     f"attachment; filename*=UTF-8''{quote(fname)}"})
+
+        # 1) Finished transcript cached by Fetch / a previous click:
+        #    serve it with NO extraction (this click used to re-run
+        #    yt-dlp and could tip the free instance into a 502).
+        cached = transcript_cache_get(url)
+        if cached and cached.get(fmt):
+            log.info("transcript cache hit key=%s", _cache_key(url))
+            return _transcript_response(cached[fmt], cached.get("title"),
+                                        cached.get("language"))
+        # 2) Cached info from Fetch: caption track URL is already
+        #    known, just fetch the caption file itself (light).
+        info = info_cache_get(url)
+        # 3) YouTube with nothing cached: light timedtext endpoints
+        #    before any heavy extraction.
+        if not info and is_youtube(platform) and youtube_video_id(url):
+            cues, lang, _src = youtube_timedtext_transcript(
+                youtube_video_id(url))
+            if cues:
+                title = (_youtube_oembed(url).get("title") or "video")
+                transcript_cache_put(url, title, lang, cues)
+                return _transcript_response(
+                    transcript_srt(cues) if fmt == "srt"
+                    else transcript_txt(cues), title, lang)
+        # 4) Last resort: extract (get_info caches for next time).
+        if not info:
+            try:
+                info = get_info(url)
+            except BusyError as e:
+                return _json_error(str(e), 503, platform)
+            except Exception as e:
+                if is_youtube(platform) and youtube_video_id(url):
+                    return _json_error(
+                        "No transcript or captions are available for this "
+                        "video. Transcript works when the video has "
+                        "subtitles or automatic captions.", 404)
+                return _json_error(clean_error(e, url), 400, platform)
         track = pick_caption_track(info)
         if not track:
+            # Cached info may be the blocked-fallback shape (no
+            # caption tracks in it): one light timedtext attempt.
+            if is_youtube(platform) and youtube_video_id(url):
+                cues, lang, _src = youtube_timedtext_transcript(
+                    youtube_video_id(url))
+                if cues:
+                    transcript_cache_put(url, info.get("title"), lang, cues)
+                    return _transcript_response(
+                        transcript_srt(cues) if fmt == "srt"
+                        else transcript_txt(cues), info.get("title"), lang)
             return _json_error(
                 "No transcript or captions are available for this video. "
                 "Transcript works when the video has subtitles or automatic "
@@ -1935,38 +2170,57 @@ def api_download():
             return _json_error(
                 "Transcript could not be downloaded for this video. "
                 "Please try again, or try another video with captions.", 502)
-        content = transcript_srt(cues) if fmt == "srt" else transcript_txt(cues)
-        title = re.sub(r"[\\/:*?\"<>|]+", " ", info.get("title") or "video")
-        title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
-        fname = f"{title} transcript ({track['language']}).{fmt}"
-        return Response(content, mimetype="text/plain; charset=utf-8", headers={
-            "Content-Disposition":
-                f"attachment; filename*=UTF-8''{quote(fname)}"})
+        transcript_cache_put(url, info.get("title"),
+                             track["language"], cues)
+        return _transcript_response(
+            transcript_srt(cues) if fmt == "srt" else transcript_txt(cues),
+            info.get("title"), track["language"])
     if kind in ("thumbnail", "cover", "photo"):
+        fname = ("reel-cover.jpg" if platform == "Instagram"
+                 else "photo.jpg" if kind == "photo" or platform == "Pinterest"
+                 else "thumbnail.jpg")
+        inline = request.args.get("inline") == "1"
+
+        def _image_response(data):
+            headers = {"Cache-Control": "private, max-age=1800"}
+            if not inline:
+                headers["Content-Disposition"] = (
+                    f"attachment; filename*=UTF-8''{quote(fname)}")
+            return Response(data, mimetype="image/jpeg", headers=headers)
+
         try:
-            try:
-                info = get_info(url)
-            except Exception:
-                if is_youtube(platform) and youtube_video_id(url):
-                    vid = youtube_video_id(url)
-                    info = {"id": vid, "thumbnails": [
-                        {"url": f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg"},
-                        {"url": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg"}]}
-                else:
+            # 1) Cached image bytes: instant, no extraction. (This
+            #    click used to re-run yt-dlp right after Fetch.)
+            data = thumbnail_cache_get(url)
+            if data:
+                log.info("thumbnail cache hit key=%s", _cache_key(url))
+                return _image_response(data)
+            # 2) Candidate URLs without heavy extraction where
+            #    possible: YouTube thumbnails are a fixed URL per
+            #    video id; other platforms use the info Fetch
+            #    already cached. Extraction is the last resort.
+            candidates = []
+            vid = youtube_video_id(url) if is_youtube(platform) else None
+            if vid:
+                candidates = [
+                    f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+                    f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"]
+            info = info_cache_get(url)
+            if info:
+                candidates += [c for c in best_thumbnails(info)
+                               if c not in candidates]
+            if not candidates:
+                try:
+                    info = get_info(url)
+                except Exception:
                     info = generic_media_info(url, platform)
                     if not info:
                         raise
-            # Instagram: yt-dlp thumbnail list, biggest (reel cover) first.
-            candidates = best_thumbnails(info)
+                    info_cache_put(url, info)
+                # Instagram: yt-dlp thumbnail list, biggest first.
+                candidates = best_thumbnails(info)
             if not candidates:
                 return _json_error("No cover image found for this link.", 404)
-            # YouTube: try highest quality thumbnail first
-            vid = info.get("id")
-            if is_youtube(platform) and vid:
-                candidates = [f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg",
-                              f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
-                              f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
-                              f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"] + candidates
             data = None
             for c in candidates:
                 try:
@@ -1979,18 +2233,13 @@ def api_download():
                             data = r.read()
                     if len(data) > 2000:
                         break
+                    data = None
                 except Exception:
                     continue
             if not data:
                 return _json_error("Cover image download failed. Please try again.", 502)
-            fname = ("reel-cover.jpg" if platform == "Instagram"
-                     else "photo.jpg" if kind == "photo" or platform == "Pinterest"
-                     else "thumbnail.jpg")
-            tmp = os.path.join(tempfile.gettempdir(), fname)
-            with open(tmp, "wb") as fh:
-                fh.write(data)
-            inline = request.args.get("inline") == "1"
-            return send_file(tmp, as_attachment=not inline, download_name=fname)
+            thumbnail_cache_put(url, data)
+            return _image_response(data)
         except Exception as e:
             return _json_error(clean_error(e, url), 400, platform)
 
@@ -2353,6 +2602,42 @@ async function pasteLink(){
   if(t){document.getElementById('url').value=t.trim();showPlatform();}
  }catch(e){document.getElementById('url').focus();}
 }
+// Thumbnail/transcript are small files: download via fetch so a
+// busy/restarting server shows a message here and retries, instead
+// of navigating the whole page to a 502 error screen.
+async function smallDownload(ev){
+ var a=ev.currentTarget,href=a.getAttribute('href');
+ if(!href||href==='#')return;
+ ev.preventDefault();
+ var err=document.getElementById('err'),old=a.textContent;
+ a.style.pointerEvents='none';a.textContent='Downloading...';
+ try{
+  for(var attempt=0;attempt<4;attempt++){
+   try{
+    var r=await fetch(href);
+    if(r.status===502||r.status===503){await new Promise(function(s){setTimeout(s,4000);});continue;}
+    if(!r.ok){var d=await r.json().catch(function(){return{};});var be=new Error(d.error||'Download failed. Please try again.');be.final=true;throw be;}
+    var blob=await r.blob(),name='download';
+    var cd=r.headers.get('Content-Disposition')||'';
+    var m=cd.match(/filename\*=UTF-8''([^;]+)/)||cd.match(/filename="?([^";]+)"?/);
+    if(m)name=decodeURIComponent(m[1]);
+    var u=URL.createObjectURL(blob),t=document.createElement('a');
+    t.href=u;t.download=name;document.body.appendChild(t);t.click();t.remove();
+    setTimeout(function(){URL.revokeObjectURL(u);},4000);
+    err.style.display='none';return;
+   }catch(e){
+    if(e&&e.final)throw e;
+    if(attempt===3)throw new Error('Server is busy or restarting. Please wait a minute and tap again.');
+    await new Promise(function(s){setTimeout(s,4000);});
+   }
+  }
+  throw new Error('Server is busy or restarting. Please wait a minute and tap again.');
+ }catch(e){err.textContent=e.message;err.style.display='block';}
+ finally{a.style.pointerEvents='';a.textContent=old;}
+}
+['dlThumb','dlTranscriptTxt','dlTranscriptSrt'].forEach(function(id){
+ var el=document.getElementById(id);if(el)el.addEventListener('click',smallDownload);
+});
 async function fetchInfo(){
  const url=document.getElementById('url').value.trim();
  const err=document.getElementById('err'),card=document.getElementById('card'),btn=document.getElementById('fetch');

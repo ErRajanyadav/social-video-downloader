@@ -91,8 +91,8 @@ echo "WARP: wireproxy SOCKS5 starting on 127.0.0.1:1080"
 # show whether YouTube will use WARP or fall back. Bounded wait:
 # never hold app startup or a request hostage to the tunnel.
 i=0
-while [ "$i" -lt 20 ]; do
-  trace="$(curl -fsS --max-time 4 \
+while [ "$i" -lt 15 ]; do
+  trace="$(curl -fsS --max-time 3 \
     --socks5-hostname 127.0.0.1:1080 \
     https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
   case "$trace" in

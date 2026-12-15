@@ -257,3 +257,34 @@ the whole file. Fixed, memory stays flat at any file size:
   file into RAM.
 - Transient network truncation mid-download now retries (another
   client resumes from the `.part` file; 5 transfer retries).
+
+## 502 restart-gap fix (15 Dec 2026, night)
+
+After video+audio downloads worked, clicking Thumbnail/Transcript
+could show Render's 502 page. Three causes, all fixed:
+
+- Gunicorn `--max-requests 50` recycled the only worker right after
+  a few downloads. Removed (opt back in with `GUNICORN_MAX_REQUESTS`
+  only if a leak is proven). Now 1 worker x 4 threads, `--preload`
+  so a replacement worker starts fast; extra threads serve page,
+  health and cached thumbnail/transcript while a download streams.
+- WARP registration/handshake ran BEFORE gunicorn, so on every
+  instance restart the port stayed closed for up to a minute (502).
+  WARP now starts in the background in parallel; gunicorn opens the
+  port immediately, and the first YouTube extraction waits briefly
+  for the tunnel inside app.py instead of falling back to the
+  bot-blocked direct IP. `GET /api/health` answers instantly and
+  reports whether the WARP proxy is reachable yet.
+- Thumbnail/Transcript clicks re-ran the full yt-dlp extraction
+  even though Fetch had just extracted the same video. Fetch now
+  caches a slim info dict (formats, caption tracks, thumbnail
+  URLs) per video id in memory + JSON on disk (30 min TTL,
+  `INFO_CACHE_TTL`), and finished transcript TXT/SRT plus thumbnail
+  image bytes are cached too. YouTube thumbnails are fetched from
+  the fixed img.youtube.com URL with no extraction at all, and a
+  YouTube transcript tries the light timedtext endpoints before
+  any extraction. Video/audio downloads still extract fresh.
+- The page downloads thumbnail/transcript via fetch with automatic
+  retry on 502/503 and an on-page message, instead of navigating
+  to an error page. CORS for the GitHub Pages frontend
+  (errajanyadav.github.io) is in app.py, with `/api/health`.
