@@ -1,4 +1,5 @@
-import html, json, os, re, ssl, subprocess, tempfile, urllib.request
+import html, json, logging, os, re, ssl, subprocess, sys, tempfile, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote, urlparse
 from flask import Flask, request, jsonify, send_file, Response
 import yt_dlp
@@ -188,6 +189,9 @@ def transcript_srt(cues):
     return "\n".join(out)
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                    format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("downloader")
 DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -239,6 +243,7 @@ def clean_error(e, url=""):
 # android_vr works but usually only low quality, so it is near the end.
 YOUTUBE_ATTEMPTS = [
     {"player_client": ["default", "tv_embedded"]},
+    {"player_client": ["mweb"]},  # PO-token (bgutil) mainly helps mweb GVS
     {"player_client": ["tv_embedded"]},
     {"player_client": ["tv"]},
     {"player_client": ["android"]},
@@ -267,7 +272,12 @@ def _is_retryable_youtube_error(e):
 # are not strictly IP-bound. This is a best-effort fallback only: public
 # instances can rate-limit or disappear. Override with INVIDIOUS_INSTANCES
 # env (comma-separated). No cookies, no account, no DRM bypass.
-DEFAULT_INVIDIOUS = ["https://yt.chocolatemoo53.com"]
+DEFAULT_INVIDIOUS = [
+    "https://yt.chocolatemoo53.com",      # only official-list instance with API open (Dec 2026)
+    "https://invidious.tiekoetter.com",   # official list; API flag off, tried anyway
+    "https://invidious.nerdvpn.de",       # official list; API flag off, tried anyway
+    "https://inv.nadeko.net",             # official list; CAPTCHA, usually 403, tried last
+]
 
 def youtube_video_id(url):
     parsed = urlparse(url)
@@ -281,33 +291,65 @@ def youtube_video_id(url):
     v = parse_qs(parsed.query).get("v") or []
     return v[0] if v else None
 
+
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
 def _http_get_json(url, timeout=20):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    headers = dict(BROWSER_HEADERS)
+    parsed = urlparse(url)
+    headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:
-        import certifi
-        ctx = ssl.create_default_context(cafile=certifi.where())
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
+            body = r.read()
+    except urllib.error.HTTPError as e:
+        snippet = ""
+        try:
+            snippet = e.read(200).decode("utf-8", "replace").strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code} from {parsed.netloc} {snippet[:120]}") from e
+    except Exception as e:
+        if "timed out" in str(e).lower() or "timeout" in str(e).lower():
+            raise RuntimeError(f"{type(e).__name__}: {e}") from e
+        # Sandbox proxy CA quirk only; Render has normal CA bundle.
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                body = r.read()
+        except Exception:
+            raise RuntimeError(f"{type(e).__name__}: {e}") from e
+    return json.loads(body.decode("utf-8", "replace"))
+
+_INSTANCE_CACHE = {"at": 0, "list": None}
 
 def _invidious_instances():
     env = os.environ.get("INVIDIOUS_INSTANCES", "").strip()
     if env:
         return [x.strip().rstrip("/") for x in env.split(",") if x.strip()]
+    now = time.time()
+    if _INSTANCE_CACHE["list"] and now - _INSTANCE_CACHE["at"] < 1800:
+        return list(_INSTANCE_CACHE["list"])
     instances = list(DEFAULT_INVIDIOUS)
     try:
         data = _http_get_json(
-            "https://api.invidious.io/instances.json?sort_by=health", timeout=8)
+            "https://api.invidious.io/instances.json?sort_by=health", timeout=10)
         for _name, meta in data:
             if meta.get("type") == "https" and meta.get("api") and meta.get("uri"):
                 uri = meta["uri"].rstrip("/")
                 if uri not in instances:
-                    instances.append(uri)
-    except Exception:
-        pass
+                    instances.insert(1, uri)  # dynamic api-open instances near front
+        log.info("invidious instances: %s", instances)
+    except Exception as e:
+        log.warning("invidious instance list fetch failed: %s", e)
+    _INSTANCE_CACHE.update(at=now, list=list(instances))
     return instances
 
 def _parse_invidious_format(f):
@@ -341,51 +383,73 @@ def _parse_invidious_format(f):
         "protocol": "https",
     }
 
+
+def _invidious_one(base, vid):
+    d = _http_get_json(f"{base}/api/v1/videos/{vid}", timeout=15)
+    if not isinstance(d, dict) or not d.get("title") or not (
+            d.get("adaptiveFormats") or d.get("formatStreams")):
+        raise ValueError(f"empty Invidious response from {base}: "
+                         f"{str(d)[:160]}")
+    formats = []
+    for f in d.get("formatStreams") or []:
+        f = dict(f); f["_combined"] = True
+        formats.append(_parse_invidious_format(f))
+    for f in d.get("adaptiveFormats") or []:
+        formats.append(_parse_invidious_format(f))
+    formats = [f for f in formats if f["url"]]
+    if not formats:
+        raise ValueError(f"no stream URLs from {base}")
+    thumbs = [{"url": t.get("url"), "width": t.get("width"),
+               "height": t.get("height")}
+              for t in d.get("videoThumbnails") or [] if t.get("url")]
+    subtitles = {}
+    for c in d.get("captions") or []:
+        curl = c.get("url") or ""
+        if curl.startswith("/"):
+            curl = base + curl
+        if curl:
+            lang = c.get("language_code") or "en"
+            subtitles.setdefault(lang, []).append({"url": curl, "ext": "vtt"})
+    log.info("invidious OK %s video=%s formats=%d", base, vid, len(formats))
+    return {
+        "id": vid, "title": d.get("title"),
+        "uploader": d.get("author"), "channel": d.get("author"),
+        "duration": d.get("lengthSeconds"),
+        "thumbnail": thumbs[0]["url"] if thumbs else None,
+        "thumbnails": thumbs, "formats": formats,
+        "subtitles": subtitles, "automatic_captions": {},
+        "extractor_key": "InvidiousFallback",
+        "_fallback_source": base,
+    }
+
 def invidious_info(url):
-    """Return yt-dlp-shaped info dict from a public Invidious instance."""
+    """Race public Invidious instances in parallel; first success wins.
+
+    Every failure is logged (Render logs) instead of swallowed, so a live
+    block can be diagnosed: 403 = instance blocks datacenter IP,
+    timeout = instance slow/down, empty = instance bot-blocked by YouTube.
+    """
     vid = youtube_video_id(url)
     if not vid:
         raise ValueError("Could not read YouTube video ID from link")
-    last = None
-    for base in _invidious_instances():
-        try:
-            d = _http_get_json(f"{base}/api/v1/videos/{vid}", timeout=25)
-            if not d.get("title") or not (d.get("adaptiveFormats") or d.get("formatStreams")):
-                raise ValueError("empty Invidious response")
-            formats = []
-            for f in d.get("formatStreams") or []:
-                f = dict(f); f["_combined"] = True
-                formats.append(_parse_invidious_format(f))
-            for f in d.get("adaptiveFormats") or []:
-                formats.append(_parse_invidious_format(f))
-            formats = [f for f in formats if f["url"]]
-            thumbs = [{"url": t.get("url"), "width": t.get("width"),
-                       "height": t.get("height")}
-                      for t in d.get("videoThumbnails") or [] if t.get("url")]
-            # Captions -> subtitles shape used by transcript feature
-            subtitles = {}
-            for c in d.get("captions") or []:
-                curl = c.get("url") or ""
-                if curl.startswith("/"):
-                    curl = base + curl
-                if curl:
-                    lang = c.get("language_code") or "en"
-                    subtitles.setdefault(lang, []).append(
-                        {"url": curl, "ext": "vtt"})
-            return {
-                "id": vid, "title": d.get("title"),
-                "uploader": d.get("author"), "channel": d.get("author"),
-                "duration": d.get("lengthSeconds"),
-                "thumbnail": thumbs[0]["url"] if thumbs else None,
-                "thumbnails": thumbs, "formats": formats,
-                "subtitles": subtitles, "automatic_captions": {},
-                "extractor_key": "InvidiousFallback",
-                "_fallback_source": base,
-            }
-        except Exception as e:
-            last = e
-            continue
-    raise last or ValueError("Invidious fallback failed")
+    instances = _invidious_instances()
+    errors = []
+    pool = ThreadPoolExecutor(max_workers=min(6, len(instances)))
+    try:
+        futures = {pool.submit(_invidious_one, base, vid): base
+                   for base in instances}
+        for fut in as_completed(futures, timeout=35):
+            base = futures[fut]
+            try:
+                return fut.result()
+            except Exception as e:
+                errors.append(f"{base}: {e}")
+                log.warning("invidious FAIL %s video=%s err=%s", base, vid, e)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    raise RuntimeError("Invidious fallback failed on all instances: "
+                       + " | ".join(errors))
+
 
 def _download_to(url, path):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -466,6 +530,7 @@ def invidious_download(url, base_opts):
                    check=True, capture_output=True, timeout=900)
     return info, out
 
+
 def extract_with_fallback(url, base_opts, download=False):
     """extract_info with YouTube player-client fallback; other platforms once."""
     if not is_youtube(detect_platform(url)):
@@ -474,10 +539,16 @@ def extract_with_fallback(url, base_opts, download=False):
             filename = ydl.prepare_filename(info) if download else None
         return info, filename
     last_error = None
+    invidious_tried = False
     for attempt_index, attempt in enumerate(YOUTUBE_ATTEMPTS):
         opts = dict(base_opts)
-        opts["extractor_args"] = {"youtube": {
-            "player_client": attempt["player_client"]}}
+        opts.setdefault("socket_timeout", 20)
+        extractor_args = {"youtube": {"player_client": attempt["player_client"]}}
+        pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
+        if pot_url:
+            # bgutil PO-token sidecar in Docker (see Dockerfile/start.sh).
+            extractor_args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
+        opts["extractor_args"] = extractor_args
         if attempt.get("impersonate"):
             try:
                 from yt_dlp.networking.impersonate import ImpersonateTarget
@@ -487,31 +558,36 @@ def extract_with_fallback(url, base_opts, download=False):
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=download)
-                # prepare_filename needs the ydl; caller uses returned filename
                 filename = ydl.prepare_filename(info) if download else None
+            log.info("youtube yt-dlp OK client=%s download=%s",
+                     attempt["player_client"], download)
             return info, filename
         except Exception as e:
             last_error = e
+            log.warning("youtube yt-dlp FAIL client=%s err=%s",
+                        attempt["player_client"], str(e)[:220])
             if not _is_retryable_youtube_error(e):
                 raise
-            # After the two strongest clients fail with a bot block, try the
-            # Invidious public-instance fallback instead of grinding through
-            # every remaining client on a blocked datacenter IP.
-            if attempt_index >= 1:
+            # After the strongest clients fail with a bot block, try the
+            # Invidious fallback ONCE (previously it was retried after every
+            # remaining client, multiplying timeouts and hiding the cause).
+            if attempt_index >= 2 and not invidious_tried:
+                invidious_tried = True
                 try:
                     if download:
                         return invidious_download(url, base_opts)
                     return invidious_info(url), None
-                except Exception:
-                    pass  # fall through to remaining yt-dlp clients
-    # Last resort after all clients
-    try:
-        if download:
-            return invidious_download(url, base_opts)
-        return invidious_info(url), None
-    except Exception:
-        pass
+                except Exception as inv_e:
+                    log.warning("invidious fallback failed: %s", inv_e)
+    if not invidious_tried:
+        try:
+            if download:
+                return invidious_download(url, base_opts)
+            return invidious_info(url), None
+        except Exception as inv_e:
+            log.warning("invidious fallback failed: %s", inv_e)
     raise last_error
+
 
 def get_info(url):
     opts = {"quiet": True, "no_warnings": True, "skip_download": True,
@@ -520,6 +596,27 @@ def get_info(url):
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0]
     return info
+
+
+@app.route("/api/diag/youtube")
+def api_diag_youtube():
+    """Live diagnosis: which Invidious instances answer from THIS server IP."""
+    vid = (request.args.get("v") or "jNQXAC9IVRw").strip()
+    results = []
+    for base in _invidious_instances():
+        started = time.time()
+        try:
+            info = _invidious_one(base, vid)
+            results.append({"instance": base, "ok": True,
+                            "seconds": round(time.time() - started, 1),
+                            "title": info.get("title"),
+                            "formats": len(info.get("formats") or [])})
+        except Exception as e:
+            results.append({"instance": base, "ok": False,
+                            "seconds": round(time.time() - started, 1),
+                            "error": str(e)[:240]})
+    return jsonify(video=vid, bgutil_pot_url=bool(
+        os.environ.get("BGUTIL_POT_URL")), results=results)
 
 @app.route("/")
 def home():

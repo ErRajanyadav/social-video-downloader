@@ -61,3 +61,23 @@ be blocked by YouTube themselves, in which case YouTube may still fail on the
 live server while working in the laptop version. Cobalt public APIs require
 auth/Turnstile and Piped public APIs were mostly down or bot-blocked when
 tested on 15 Dec 2026, so they are not used.
+
+## Live YouTube block: diagnosis (15 Dec 2026)
+
+If YouTube works on laptop but not on the live Render site, open:
+`https://social-video-downloader-88o0.onrender.com/api/diag/youtube?v=jNQXAC9IVRw`
+It reports, from the server IP itself, which Invidious instances answer
+(ok / HTTP 403 / timeout) and whether the bgutil PO-token provider is on.
+Server logs (Render dashboard) now log every yt-dlp client failure and every
+Invidious instance failure instead of hiding them.
+
+The Docker image also runs a bgutil PO-token provider on localhost
+(127.0.0.1:4416, never exposed) with the matching yt-dlp plugin, which helps
+mweb GVS requests. It does not guarantee bypassing an IP bot block. If
+YouTube still blocks the Render IP and all public Invidious instances refuse
+that IP, the remaining options are a different free host (new IP) or the
+laptop version.
+
+Windows: if `run.bat` ever showed `ModuleNotFoundError: No module named
+'flask'`, use the latest zip. run.bat now finds py/python, recreates a broken
+venv, and always installs requirements when Flask/yt-dlp are missing.
