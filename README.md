@@ -298,7 +298,7 @@ and the free instance sleeping between visits.
 
 - Staggered parallel client race (info fetch only, never downloads):
   the strongest player client starts alone; only if it has not
-  finished within `YT_RACE_DELAY` seconds (default 4) does the second
+  finished within `YT_RACE_DELAY` seconds (default 2.5) does the second
   client start in parallel, and the first good result wins. A
   360p-only result never beats waiting for the other racer. The
   common fast case still spawns exactly one JS engine, so Render
@@ -311,7 +311,7 @@ and the free instance sleeping between visits.
   the per-IP rate limit. After a fetch, thumbnail bytes and the
   transcript are warmed in the background (light calls only, never
   extraction) so those clicks are instant.
-- Paste-prefetch: 700 ms after a valid link is pasted/typed, the page
+- Paste-prefetch: 300 ms after a valid link is pasted/typed, the page
   quietly fetches info in the background; pressing Fetch Video then
   answers from cache/singleflight instead of starting cold.
 - Gzip for page/JSON/transcript text responses (never file
@@ -327,3 +327,45 @@ and the free instance sleeping between visits.
   open, and Render free sleep policy can change.
 - Removed the 0.5 s artificial `sleep_interval_requests` pacing and
   cached the JS-runtime lookup.
+
+## YouTube blocked-again regression fix (16 Dec 2026)
+
+Live YouTube video/audio blocked again, transcript failing, slow
+first fetch. Root causes and fixes, all in app.py:
+
+- Blocked-fallback results (title/thumbnail only, no formats) were
+  cached as normal info for 30 minutes, so later fetches showed no
+  qualities and dead download buttons. They are now flagged
+  `_blocked_fallback` and never served from cache; the next fetch
+  re-extracts. A cached YouTube entry with no formats is also a miss.
+- WARP identity rotation only fired when the LAST error was a bot
+  block and the proxy was still up. It now fires on ANY bot-block
+  seen during the request (info race, sequential clients, and
+  video/audio download), even if the proxy had fallen back to
+  direct mid-request. Once per request, 180 s cooldown as before.
+- Transcript timedtext went direct from the datacenter IP and got
+  empty/blocked bodies. Timedtext, oEmbed and caption-file fetches
+  now go through the WARP SOCKS5 tunnel first (manual SOCKS5
+  handshake in app.py), direct only as fallback. An empty/blocked
+  transcript result rotates the WARP identity once and retries, and
+  a blocked caption-track file falls back to timedtext+rotation
+  before returning an error.
+- Qualities were hidden when format height arrived as a string,
+  only in resolution/format_note, or only as a known YouTube itag.
+  `_format_dimensions` recovers width/height from all of those;
+  qualities dedupe by label (portrait 720x1280 = 720p, one button).
+  The slim cache now keeps resolution/format_note/qualityLabel.
+- Preview duration: server normalizes duration from numeric,
+  numeric-string, lengthSeconds or duration_string; the page
+  formats h:mm:ss (a 3:21:33 video no longer shows 201:33, float
+  seconds no longer break the padding).
+- Slow first fetch: the Invidious race no longer runs early and
+  stalls up to 25 s before remaining WARP clients/rotation; it is
+  the final fallback with a 10 s cap. Race stagger 4 s -> 2.5 s,
+  paste-prefetch 700 ms -> 300 ms, WARP wait 25 s -> 12 s,
+  timedtext attempts capped at 4 with 10 s timeouts.
+
+Honest limit unchanged: WARP egress is a Cloudflare IP, not a home
+IP; YouTube may block a fresh identity too. Rotation gives another
+chance, not a guarantee. Live verification still needed after
+deploy: fetch, video download, audio, thumbnail, transcript.

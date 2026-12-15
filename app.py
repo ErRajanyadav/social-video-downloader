@@ -98,6 +98,19 @@ def transcript_meta(info):
             "transcript_source": track["source"]}
 
 def _fetch_text(url):
+    # YouTube caption files (googlevideo / youtube.com timedtext) are
+    # bot-blocked from the datacenter IP just like extraction: go via
+    # the WARP proxy first when it is up, direct only as fallback.
+    host = (urlparse(url).hostname or "").lower()
+    if any(h in host for h in ("youtube.com", "googlevideo.com",
+                               "ytimg.com")):
+        try:
+            text = _fetch_text_via_warp(url, timeout=12)
+            if text and text.strip():
+                return text
+        except Exception as e:
+            log.warning("caption fetch via WARP failed host=%s err=%s; "
+                        "trying direct", host, str(e)[:160])
     # Captions may live on dual-stack hosts (Invidious/googlevideo); force
     # IPv4 first so Render (no IPv6 route) does not die with Errno 101.
     try:
@@ -555,6 +568,104 @@ def _rotate_warp_identity():
             return False
     _invalidate_youtube_proxy()
     return _youtube_proxy(wait_seconds=10) is not None
+
+
+# ---- Light YouTube text fetch via WARP (timedtext / oEmbed) ----
+# Regression 15-16 Dec: transcript timedtext went DIRECT from the
+# Render datacenter IP, so YouTube returned empty/blocked bodies even
+# though yt-dlp extraction via WARP worked. These helpers fetch light
+# youtube.com text through the same wireproxy SOCKS5 tunnel.
+def _socks5_connect(proxy, host, port, timeout):
+    """TCP connection to host:port through a SOCKS5 proxy (manual
+    handshake, no auth or username/password). Raises on failure."""
+    from urllib.parse import unquote
+    pp = urlparse(proxy)
+    raw = socket.create_connection((pp.hostname, pp.port), timeout=timeout)
+    raw.settimeout(timeout)
+    try:
+        methods = b"\x00\x02" if pp.username else b"\x00"
+        raw.sendall(b"\x05" + bytes([len(methods)]) + methods)
+        resp = raw.recv(2)
+        if len(resp) != 2 or resp[0] != 5 or resp[1] == 0xFF:
+            raise RuntimeError("SOCKS5 handshake rejected")
+        if resp[1] == 2:  # username/password
+            user = unquote(pp.username or "").encode()
+            pw = unquote(pp.password or "").encode()
+            raw.sendall(b"\x01" + bytes([len(user)]) + user
+                        + bytes([len(pw)]) + pw)
+            resp = raw.recv(2)
+            if len(resp) != 2 or resp[1] != 0:
+                raise RuntimeError("SOCKS5 auth rejected")
+        host_b = host.encode("idna")
+        raw.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b
+                    + int(port).to_bytes(2, "big"))
+        head = raw.recv(4)
+        if len(head) != 4 or head[1] != 0:
+            raise RuntimeError(f"SOCKS5 connect failed rep="
+                               f"{head[1] if len(head) > 1 else '?'}")
+        atyp = head[3]
+        if atyp == 1:
+            raw.recv(4)
+        elif atyp == 3:
+            raw.recv(raw.recv(1)[0])
+        elif atyp == 4:
+            raw.recv(16)
+        raw.recv(2)  # bound port
+        return raw
+    except Exception:
+        raw.close()
+        raise
+
+def _fetch_text_via_warp(url, timeout=12):
+    """GET url as text through the WARP SOCKS5 proxy. Raises if the
+    proxy is down or the HTTP status is >= 400 (403/429 = blocked)."""
+    proxy = _youtube_proxy(wait_seconds=10)
+    if not proxy:
+        raise RuntimeError("WARP proxy not reachable")
+    if urlparse(proxy).scheme not in ("socks5", "socks5h"):
+        raise RuntimeError("YT_PROXY is not SOCKS5")
+    current = url
+    for _hop in range(5):
+        parsed = urlparse(current)
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        sock = _socks5_connect(proxy, host, port, timeout)
+        if parsed.scheme == "https":
+            sock = _tls_context().wrap_socket(sock, server_hostname=host)
+        sock.settimeout(timeout)
+        conn_cls = (http.client.HTTPSConnection
+                    if parsed.scheme == "https"
+                    else http.client.HTTPConnection)
+        conn = conn_cls(host, port, timeout=timeout)
+        conn.sock = sock
+        try:
+            conn.request("GET", path, headers={
+                "User-Agent": BROWSER_HEADERS["User-Agent"],
+                "Accept-Language": "en-US,en;q=0.9",
+                "Accept-Encoding": "identity", "Connection": "close",
+                "Host": parsed.netloc})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status in (301, 302, 303, 307, 308) \
+                    and resp.getheader("Location"):
+                from urllib.parse import urljoin
+                current = urljoin(current, resp.getheader("Location"))
+                continue
+            if resp.status >= 400:
+                raise RuntimeError(f"HTTP {resp.status} via WARP from {host}")
+            if (resp.getheader("Content-Encoding") or "").lower() == "gzip":
+                body = gzip.decompress(body)
+            return body.decode("utf-8", "replace")
+        finally:
+            conn.close()
+    raise RuntimeError("too many redirects via WARP")
+
+def _is_youtube_text_host(url):
+    host = (urlparse(url).hostname or "").lower()
+    return _host_is(host, "youtube.com") or _host_is(host, "youtu.be")
 
 
 # ---- YouTube fallback via public Invidious instances ----
@@ -1041,7 +1152,7 @@ def _piped_one(base, vid):
         "_ipv4_diag": _LAST_HTTP_DIAG.get(urlparse(base).hostname),
     }
 
-def invidious_info(url):
+def invidious_info(url, timeout=12):
     """Race public Invidious instances in parallel; first success wins.
 
     Every failure is logged (Render logs) instead of swallowed, so a live
@@ -1057,7 +1168,7 @@ def invidious_info(url):
     pool = ThreadPoolExecutor(max_workers=min(3, len(racers)))  # free-tier RAM
     try:
         futures = {pool.submit(fn, base, vid): base for fn, base in racers}
-        for fut in as_completed(futures, timeout=25):
+        for fut in as_completed(futures, timeout=timeout):
             base = futures[fut]
             try:
                 return fut.result()
@@ -1069,6 +1180,79 @@ def invidious_info(url):
     raise RuntimeError("Invidious fallback failed on all instances: "
                        + " | ".join(errors))
 
+
+def _duration_seconds(info):
+    """Duration in whole seconds from any extractor shape: numeric,
+    numeric string, lengthSeconds, or duration_string h:mm:ss."""
+    if not info:
+        return None
+    for key in ("duration", "lengthSeconds", "duration_seconds"):
+        val = info.get(key)
+        if val is None or val == "":
+            continue
+        try:
+            secs = int(float(val))
+            if secs > 0:
+                return secs
+        except (TypeError, ValueError):
+            pass
+    text = str(info.get("duration_string") or "").strip()
+    if text:
+        parts = text.split(":")
+        try:
+            secs = 0
+            for part in parts:
+                secs = secs * 60 + int(float(part))
+            if secs > 0:
+                return secs
+        except ValueError:
+            pass
+    return None
+
+_ITAG_HEIGHTS = {18: 360, 22: 720, 37: 1080, 38: 3072, 43: 360,
+                 44: 480, 45: 720, 46: 1080, 59: 480, 78: 480,
+                 133: 240, 134: 360, 135: 480, 136: 720, 137: 1080,
+                 138: 2160, 160: 144, 242: 240, 243: 360, 244: 480,
+                 247: 720, 248: 1080, 264: 1440, 266: 2160, 271: 1440,
+                 272: 2160, 278: 144, 298: 720, 299: 1080, 302: 720,
+                 303: 1080, 308: 1440, 313: 2160, 315: 2160, 394: 144,
+                 395: 240, 396: 360, 397: 480, 398: 720, 399: 1080,
+                 400: 1440, 401: 2160, 571: 4320}
+
+def _format_dimensions(f):
+    """(width, height) from any format shape, else (None, None).
+    Formats exist but qualities were hidden when height arrived as a
+    string, only in resolution/format_note, or only as a known itag."""
+    def _num(v):
+        try:
+            n = int(float(v))
+            return n if n > 0 else None
+        except (TypeError, ValueError):
+            return None
+    w, h = _num(f.get("width")), _num(f.get("height"))
+    if h:
+        return w or h, h
+    for text in (f.get("resolution"), f.get("format_note"),
+                 f.get("qualityLabel"), f.get("quality")):
+        text = str(text or "")
+        m = re.search(r"(\d{3,5})\s*x\s*(\d{3,5})", text)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        m = re.search(r"\b(\d{3,4})p\b", text)
+        if m:
+            h = int(m.group(1))
+            return w or h, h
+    m = re.search(r"mp4-(\d+)p", f.get("url") or "")
+    if m:
+        h = int(m.group(1))
+        return w or h, h
+    fid = str(f.get("format_id") or "").split("-")[0]
+    if fid.isdigit() and int(fid) in _ITAG_HEIGHTS:
+        h = _ITAG_HEIGHTS[int(fid)]
+        return w or h, h
+    if w:
+        return w, w
+    return None, None
 
 def _video_format_selector(fid="", height=""):
     """Format selector that prefers a PROGRESSIVE combined format
@@ -1289,7 +1473,7 @@ def invidious_download(url, base_opts):
 # Python; it is daemonised, bounded by the same socket timeouts, and
 # its result is discarded. That is the honest trade-off for early win.
 YT_RACE_ENABLED = os.environ.get("YT_RACE", "1") != "0"
-YT_RACE_DELAY = float(os.environ.get("YT_RACE_DELAY", "4"))
+YT_RACE_DELAY = float(os.environ.get("YT_RACE_DELAY", "2.5"))
 
 def _info_heights(info):
     return [f.get("height") or 0 for f in (info or {}).get("formats") or []
@@ -1427,11 +1611,13 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
     # None (proxy down/unset) means direct connection. Wait up to 25s:
     # WARP starts in the background now, so on a fresh instance the
     # tunnel may still be handshaking when the first fetch arrives.
-    proxy = _youtube_proxy(wait_seconds=25)
+    proxy = _youtube_proxy(wait_seconds=12)
     if proxy:
         log.info("youtube via proxy %s", _mask_proxy(proxy))
     attempts = YOUTUBE_ATTEMPTS_WARP if proxy else YOUTUBE_ATTEMPTS
     rotated = False
+    had_proxy = bool(proxy)
+    saw_block = False  # any bot-block this request (download too)
     while True:
         attempt_index = 0
         # Speed: staggered parallel race of the 2 strongest clients
@@ -1455,13 +1641,13 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
             if race["non_retryable"] is not None:
                 raise race["non_retryable"]
             last_error = race["last_error"]
+            if last_error is not None and _is_youtube_block_error(last_error):
+                saw_block = True
             attempt_index = race["tried"]
-            if not invidious_tried:
-                invidious_tried = True
-                try:
-                    return invidious_info(url), None
-                except Exception as inv_e:
-                    log.warning("invidious fallback failed: %s", inv_e)
+            # No early Invidious race here: it burned up to 25s before
+            # the remaining WARP clients / identity rotation even ran
+            # (slow first fetch). Invidious is the final fallback,
+            # after rotation, with a short cap.
         while attempt_index < len(attempts):
             attempt = attempts[attempt_index]
             try:
@@ -1497,42 +1683,37 @@ def _extract_with_fallback_inner(url, base_opts, download=False):
                                 _mask_proxy(proxy), str(e)[:220])
                     _invalidate_youtube_proxy()
                     proxy = None
+                    attempts = YOUTUBE_ATTEMPTS
+                    attempt_index = 0
                     continue
                 last_error = e
                 log.warning("youtube yt-dlp FAIL client=%s via=%s err=%s",
                             attempt["player_client"],
                             _mask_proxy(proxy) if proxy else "direct",
                             str(e)[:220])
+                if _is_youtube_block_error(e):
+                    saw_block = True
                 if not _is_retryable_youtube_error(e):
                     raise
-                # After the strongest clients fail with a bot block, try the
-                # Invidious fallback ONCE (previously it was retried after every
-                # remaining client, multiplying timeouts and hiding the cause).
-                if attempt_index >= 1 and not invidious_tried:
-                    invidious_tried = True
-                    try:
-                        if download:
-                            return invidious_download(url, base_opts)
-                        return invidious_info(url), None
-                    except Exception as inv_e:
-                        log.warning("invidious fallback failed: %s", inv_e)
                 attempt_index += 1
         # All clients bot-blocked via WARP: rotate the WARP identity
         # ONCE (fresh registration = new egress IP) and retry the
         # strongest clients. Sequential + cooldown-guarded, so RAM
         # stays flat. Direct (no proxy) never rotates.
-        if (proxy and not rotated and last_error is not None
-                and _is_youtube_block_error(last_error)
+        if (had_proxy and not rotated and saw_block
                 and _rotate_warp_identity()):
             rotated = True
+            proxy = _youtube_proxy(wait_seconds=10)
             attempts = YOUTUBE_ATTEMPTS_WARP_ROTATED
+            log.info("youtube retrying after WARP rotation download=%s",
+                     download)
             continue
         break
     if not invidious_tried:
         try:
             if download:
                 return invidious_download(url, base_opts)
-            return invidious_info(url), None
+            return invidious_info(url, timeout=10), None
         except Exception as inv_e:
             log.warning("invidious fallback failed: %s", inv_e)
     if poor_info is not None and not download:
@@ -1611,11 +1792,14 @@ def _slim_captions(tracks):
 def _slim_info(info):
     fmt_keys = ("format_id", "ext", "url", "width", "height", "vcodec",
                 "acodec", "protocol", "tbr", "abr", "filesize",
-                "filesize_approx")
+                "filesize_approx", "resolution", "format_note",
+                "qualityLabel", "fps", "vbr")
     return {
         "id": info.get("id"), "title": info.get("title"),
         "uploader": info.get("uploader"), "channel": info.get("channel"),
-        "duration": info.get("duration"),
+        "duration": _duration_seconds(info),
+        "duration_string": info.get("duration_string"),
+        "_blocked_fallback": bool(info.get("_blocked_fallback")),
         "thumbnail": info.get("thumbnail"),
         "thumbnails": [{"url": t["url"], "width": t.get("width"),
                         "height": t.get("height")}
@@ -1749,9 +1933,14 @@ def _warm_thumbnail_transcript(url, info):
 def get_info(url, use_cache=True):
     if use_cache:
         cached = info_cache_get(url)
-        if cached:
-            log.info("info cache hit key=%s", _cache_key(url))
-            return cached
+        if cached and not cached.get("_blocked_fallback"):
+            # A cached blocked-fallback (no formats/qualities) must
+            # never be served as real info for 30 minutes: that hid
+            # qualities and enabled dead download buttons. Re-extract.
+            if not (is_youtube(detect_platform(url))
+                    and not cached.get("formats")):
+                log.info("info cache hit key=%s", _cache_key(url))
+                return cached
     key = _cache_key(url)
     with _INFLIGHT_LOCK:
         entry = _INFLIGHT.get(key)
@@ -1804,8 +1993,19 @@ def _extract_info(url):
 # and a transcript attempt via the timedtext captions endpoints.
 # Video/audio download stays honestly marked blocked on this server.
 def _fetch_text_direct(url, timeout=15):
-    """Plain urllib first (fast for youtube.com oEmbed/timedtext, also
-    behind a proxy); IPv4-forced path as fallback for Render."""
+    """youtube.com text via WARP first (direct datacenter IP is
+    bot-blocked: empty timedtext bodies), then plain urllib, then
+    IPv4-forced path as fallback for Render."""
+    if _is_youtube_text_host(url):
+        try:
+            text = _fetch_text_via_warp(url, timeout=min(timeout, 12))
+            if text and text.strip():
+                return text
+            log.warning("youtube text via WARP empty url=%s; direct next",
+                        url[:100])
+        except Exception as e:
+            log.warning("youtube text via WARP failed url=%s err=%s; "
+                        "direct next", url[:100], str(e)[:160])
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1832,7 +2032,7 @@ def _timedtext_tracks(vid):
     """Caption tracks from timedtext type=list; [] if none/blocked."""
     try:
         raw = _fetch_text_direct(
-            f"https://www.youtube.com/api/timedtext?v={vid}&type=list")
+            f"https://www.youtube.com/api/timedtext?v={vid}&type=list", timeout=10)
     except Exception as e:
         log.warning("timedtext list failed vid=%s err=%s", vid, e)
         return []
@@ -1857,7 +2057,7 @@ def _timedtext_cues(vid, lang, kind="", name=""):
         params["name"] = name
     url = "https://www.youtube.com/api/timedtext?" + urlencode(params)
     try:
-        raw = _fetch_text_direct(url)
+        raw = _fetch_text_direct(url, timeout=10)
     except Exception as e:
         log.warning("timedtext fetch failed vid=%s lang=%s err=%s", vid, lang, e)
         return []
@@ -1865,12 +2065,24 @@ def _timedtext_cues(vid, lang, kind="", name=""):
         return []
     return parse_captions(raw, "json3")
 
-def youtube_timedtext_transcript(vid):
+def youtube_timedtext_transcript(vid, allow_rotate=True):
     """Best timedtext transcript: English, then Hindi, then any track.
 
     Returns (cues, language, source) or ([], None, None). Verifies by
     actually fetching cues, so transcript_available is never claimed
-    when YouTube returns an empty timedtext body (seen Dec 2026)."""
+    when YouTube returns an empty timedtext body (seen Dec 2026).
+    On an empty/blocked result via WARP, rotates the WARP identity
+    once (cooldown-guarded) and retries: transcript clicks get the
+    same fresh-IP chance downloads already had."""
+    cues, lang, source = _timedtext_transcript_once(vid)
+    if cues or not allow_rotate:
+        return cues, lang, source
+    if _youtube_proxy() and _rotate_warp_identity():
+        log.info("transcript retrying after WARP rotation vid=%s", vid)
+        return _timedtext_transcript_once(vid)
+    return cues, lang, source
+
+def _timedtext_transcript_once(vid):
     tracks = _timedtext_tracks(vid)
     attempts = []
     if tracks:
@@ -1881,7 +2093,7 @@ def youtube_timedtext_transcript(vid):
         # List endpoint empty/blocked: still try the common languages.
         attempts = [("en", "", ""), ("en", "asr", ""),
                     ("hi", "", ""), ("hi", "asr", "")]
-    for lang, kind, name in attempts[:6]:
+    for lang, kind, name in attempts[:4]:
         cues = _timedtext_cues(vid, lang, kind, name)
         if cues:
             source = "Auto captions" if kind == "asr" else "Subtitles"
@@ -1925,6 +2137,7 @@ def youtube_blocked_fallback(url, platform):
         "transcript_language": lang,
         "transcript_source": source,
         "_fallback": "youtube-oembed-timedtext",
+        "_blocked_fallback": True,
         "_transcript_cues": cues,
     }
 
@@ -2180,19 +2393,22 @@ def api_info():
                 return jsonify(**{k: v for k, v in fb.items()
                                   if not k.startswith("_")})
             return jsonify(error=clean_error(e, url), platform=platform), 400
-    # One entry per resolution, prefer H.264 (plays everywhere) at same size.
-    by_size = {}
+    # One entry per quality label. Dimensions may arrive as strings,
+    # only in resolution/format_note, or only as a known YouTube itag:
+    # _format_dimensions recovers them so qualities show whenever
+    # formats exist. Dedupe by label (portrait 720x1280 and landscape
+    # 1280x720 are both "720p", not two buttons).
+    by_label = {}
     for f in info.get("formats") or []:
         if f.get("vcodec") == "none":
-            continue
-        h = f.get("height")
+            continue  # audio-only
+        if (f.get("vcodec") is None
+                and (f.get("ext") or "").lower() in
+                ("m4a", "opus", "mp3", "aac", "ogg")):
+            continue  # audio-only, codec unknown
+        w, h = _format_dimensions(f)
         if not h:
-            # LinkedIn formats carry no dimensions; resolution is in the URL.
-            m = re.search(r"mp4-(\d+)p", f.get("url") or "")
-            if not m:
-                continue
-            h = int(m.group(1))
-        w = f.get("width") or h
+            continue
         label = min(w, h)
         # Prefer a progressive combined format at this size (e.g.
         # YouTube 18 over video-only 134 at 360p): downloading it
@@ -2200,15 +2416,19 @@ def api_info():
         # instance. Then H.264 (plays everywhere), then bitrate.
         combined_rank = (2 if f.get("acodec") not in (None, "none")
                          else 1 if f.get("acodec") is None else 0)
+        try:
+            tbr = float(f.get("tbr") or f.get("vbr") or 0)
+        except (TypeError, ValueError):
+            tbr = 0
         score = (combined_rank,
                  1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
-                 f.get("tbr") or 0)
-        cur = by_size.get((w, h))
+                 tbr)
+        cur = by_label.get(label)
         if cur is None or score > cur["_score"]:
-            by_size[(w, h)] = {"label": label, "width": w, "height": h,
-                                "format_id": f.get("format_id"),
-                                "ext": f.get("ext"), "_score": score}
-    qualities = sorted(by_size.values(), key=lambda q: q["label"])
+            by_label[label] = {"label": label, "width": w, "height": h,
+                               "format_id": f.get("format_id"),
+                               "ext": f.get("ext"), "_score": score}
+    qualities = sorted(by_label.values(), key=lambda q: q["label"])
     for q in qualities:
         q.pop("_score", None)
     # Preview stream: direct playable URL WITH SOUND. Never pick a known
@@ -2231,10 +2451,8 @@ def api_info():
             continue
         if str(f.get("protocol", "")).startswith(("m3u8", "http_dash")):
             continue
-        h = f.get("height") or 0
-        if not h:
-            m = re.search(r"mp4-(\d+)p", f.get("url") or "")
-            h = int(m.group(1)) if m else 0
+        _w, h = _format_dimensions(f)
+        h = h or 0
         # Known combined (audio codec named) first, then unknown-codec
         # progressive (Instagram combined MP4), then quality near 480p.
         audio_rank = 2 if f.get("acodec") not in (None, "none") else 1
@@ -2278,7 +2496,7 @@ def api_info():
         thumb = f"https://i.ytimg.com/vi/{info['id']}/hqdefault.jpg"
     return jsonify(
         title=info.get("title"), thumbnail=thumb,
-        duration=info.get("duration"), uploader=info.get("uploader") or info.get("channel"),
+        duration=_duration_seconds(info), uploader=info.get("uploader") or info.get("channel"),
         extractor=info.get("extractor_key"), qualities=qualities,
         platform=platform, cover_label=cover_label(platform),
         preview_url=preview_url, preview_label=preview_label,
@@ -2418,6 +2636,16 @@ def api_download():
             cues = parse_captions(raw, track["format"].get("ext"))
         except Exception:
             cues = []
+        if not cues and is_youtube(platform) and youtube_video_id(url):
+            # Caption file blocked/empty: timedtext via WARP, with
+            # identity rotation on block, before giving up.
+            cues, lang, _src = youtube_timedtext_transcript(
+                youtube_video_id(url))
+            if cues:
+                transcript_cache_put(url, info.get("title"), lang, cues)
+                return _transcript_response(
+                    transcript_srt(cues) if fmt == "srt"
+                    else transcript_txt(cues), info.get("title"), lang)
         if not cues:
             return _json_error(
                 "Transcript could not be downloaded for this video. "
@@ -2833,6 +3061,7 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 
 <script>
 let current="";
+function fmtDur(s){s=Math.floor(Number(s)||0);if(!s)return '';var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(x).padStart(2,'0');}
 function detectPlatform(u){
  try{var x=new URL(u),h=x.hostname.toLowerCase();}catch(e){return "";}
  if((h==='youtube.com'||h.endsWith('.youtube.com'))||h.endsWith('youtu.be'))return x.pathname.indexOf('/shorts/')===0?'YouTube Shorts':'YouTube';
@@ -2856,7 +3085,7 @@ function schedulePrefetch(){
   // Warm the server cache while the user reads the page: Fetch
   // then answers from cache/singleflight instead of starting cold.
   prefetchPromise=fetch('/api/info',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})}).catch(function(){return null;});
- },700);
+ },300);
 }
 function showPlatform(){
  var u=document.getElementById('url').value.trim(),p=u?detectPlatform(u):'';
@@ -2933,7 +3162,7 @@ async function fetchInfo(){
     emb.src=d.embed_url;emb.style.display='block';img.style.display='none';
   }
   document.getElementById('title').textContent=d.title||'Video';
-  const mins=d.duration?Math.floor(d.duration/60)+':'+String(d.duration%60).padStart(2,'0'):'';
+  const mins=d.duration?fmtDur(d.duration):'';
   var qs=d.qualities||[];
   document.getElementById('meta').textContent=[platform,d.uploader,mins,qs.length?'Up to '+qs[qs.length-1].label+'p':''].filter(Boolean).join('  |  ');
   const q='?url='+encodeURIComponent(url);
@@ -2949,7 +3178,7 @@ async function fetchInfo(){
     var na=document.createElement('a');na.className='v';na.textContent='Video download blocked on this server';na.href='#';na.style.opacity='.45';na.style.pointerEvents='none';na.style.gridColumn='1/-1';vb.appendChild(na);
   }else{
     var best=document.createElement('a');best.className='v';best.textContent='Best Quality';best.title='Download video in best quality';best.href='/api/download'+q+'&kind=video';vb.appendChild(best);
-    qs.slice().reverse().forEach(function(item){var a=document.createElement('a');a.className='v';a.textContent=item.label+'p';a.title='Download video '+item.label+'p';a.href='/api/download'+q+'&kind=video&label='+item.label+(item.format_id?'&format_id='+encodeURIComponent(item.format_id):'&height='+item.height);vb.appendChild(a);});
+    qs.slice().reverse().forEach(function(item){var a=document.createElement('a');a.className='v';a.textContent=item.label+'p';a.title='Download video '+item.label+'p';a.href='/api/download'+q+'&kind=video&label='+item.label+(item.format_id?'&format_id='+encodeURIComponent(item.format_id):'&height='+item.label);vb.appendChild(a);});
   }
   [320,192,128,64].forEach(function(k){var el=document.getElementById('dlAudio'+k);el.textContent='MP3 '+k+' kbps';el.title='Download audio MP3 '+k+' kbps';el.href='/api/download'+q+'&kind=audio&quality='+k;el.style.opacity=(d.download_blocked||isPhoto)?'.45':'';el.style.pointerEvents=(d.download_blocked||isPhoto)?'none':'';});
   var th=document.getElementById('dlThumb');th.textContent='Download '+(d.cover_label||'Thumbnail');th.href='/api/download'+q+'&kind=cover';
