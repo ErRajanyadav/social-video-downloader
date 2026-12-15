@@ -1,29 +1,42 @@
-import base64, gzip, html, http.client, json, logging, os, re, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import base64, gzip, html, http.client, json, logging, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote, urlparse
 from flask import Flask, request, jsonify, send_file, Response
 import yt_dlp
 
+def _host_is(host, domain):
+    return host == domain or host.endswith("." + domain)
+
 def detect_platform(url):
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if host.endswith("youtube.com") or host.endswith("youtu.be"):
+    if _host_is(host, "youtube.com") or _host_is(host, "youtu.be"):
         if "/shorts/" in (parsed.path or ""):
             return "YouTube Shorts"
         return "YouTube"
-    if host.endswith("instagram.com"):
+    if _host_is(host, "instagram.com"):
         return "Instagram"
-    if host.endswith("facebook.com") or host.endswith("fb.watch"):
-        return "Facebook"
-    if host.endswith("x.com") or host.endswith("twitter.com"):
+    if _host_is(host, "pinterest.com") or host == "pin.it" or ".pinterest." in host:
+        return "Pinterest"
+    if _host_is(host, "x.com") or _host_is(host, "twitter.com"):
         return "X (Twitter)"
-    if host.endswith("tiktok.com"):
+    if _host_is(host, "tiktok.com"):
         return "TikTok"
-    if host.endswith("linkedin.com"):
+    if _host_is(host, "linkedin.com"):
         return "LinkedIn"
-    if host.endswith("mxplayer.in") or host.endswith("mxplay.com"):
-        return "MX Player"
-    return "Other"
+    if _host_is(host, "vimeo.com"):
+        return "Vimeo"
+    if _host_is(host, "dailymotion.com") or host == "dai.ly":
+        return "Dailymotion"
+    if _host_is(host, "reddit.com") or host == "redd.it":
+        return "Reddit"
+    if _host_is(host, "snapchat.com"):
+        return "Snapchat"
+    if _host_is(host, "threads.net") or _host_is(host, "threads.com"):
+        return "Threads"
+    # Any other website (including VFX/stock/video sites): yt-dlp generic
+    # extractor + og:video/og:image fallback decide if media is public.
+    return "Other Website"
 
 def is_youtube(platform):
     return platform in ("YouTube", "YouTube Shorts")
@@ -33,7 +46,9 @@ def cover_label(platform):
         return "Reel Cover"
     if is_youtube(platform):
         return "Thumbnail"
-    return "Cover / Thumbnail"
+    if platform == "Pinterest":
+        return "Photo"
+    return "Photo / Cover"
 
 def best_thumbnails(info):
     thumbs = [t for t in (info.get("thumbnails") or []) if t.get("url")]
@@ -203,6 +218,61 @@ log = logging.getLogger("downloader")
 DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
+# ---- JavaScript runtime for yt-dlp EJS challenge solver ----
+# yt-dlp >=2025.11 needs a real JS engine + yt-dlp-ejs scripts (pulled by
+# the [default] extra in requirements.txt) for full YouTube formats.
+# Deno is enabled by yt-dlp by default; Node 22+ must be enabled
+# explicitly, which the old code never did even though Docker already
+# shipped Node for bgutil. Detect both (PATH, then beside the Python
+# executable, where pip installs the deno binary) and pass explicitly.
+def _find_js_runtime(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    for cand in (os.path.join(exe_dir, name), os.path.join(exe_dir, name + ".exe")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+def js_runtimes_opt():
+    runtimes = {}
+    for name in ("deno", "node"):
+        path = _find_js_runtime(name)
+        if path:
+            runtimes[name] = {"path": path}
+    return runtimes
+
+def apply_yt_dlp_common_opts(opts, youtube=False):
+    """EJS runtime + gentle pacing so one server IP looks less bot-like."""
+    runtimes = js_runtimes_opt()
+    if runtimes:
+        opts.setdefault("js_runtimes", runtimes)
+    # ejs scripts normally come from yt-dlp[default]; allow GitHub fetch
+    # only as a safety net if the installed package is mismatched.
+    opts.setdefault("remote_components", ["ejs:github"])
+    if youtube:
+        opts.setdefault("sleep_interval_requests", 0.75)
+        opts.setdefault("sleep_interval", 1)
+        opts.setdefault("max_sleep_interval", 3)
+        opts.setdefault("concurrent_fragments", 1)
+    return opts
+
+# Simple queue: at most 2 extraction/download jobs at once on this small
+# free server; extra requests wait instead of hammering platforms.
+_EXTRACT_SEMAPHORE = threading.BoundedSemaphore(2)
+# Simple per-IP rate limit for /api/info (fetch spam protection).
+_INFO_LAST = {}
+_INFO_LOCK = threading.Lock()
+def info_rate_limited(ip):
+    now = time.time()
+    with _INFO_LOCK:
+        last = _INFO_LAST.get(ip, 0)
+        _INFO_LAST[ip] = now
+        if len(_INFO_LAST) > 500:
+            _INFO_LAST.clear()
+    return (now - last) < 0.8
+
 def clean_error(e, url=""):
     msg = str(e)
     low = msg.lower()
@@ -227,10 +297,6 @@ def clean_error(e, url=""):
         return "This video is age-restricted and needs sign-in, so it cannot be downloaded here."
     if "not available" in msg.lower() or "unavailable" in msg.lower():
         return "This video is not available (removed, region-blocked, or wrong link)."
-    if detect_platform(url) == "MX Player":
-        return ("MX Player videos are usually DRM-protected or login-only, so they cannot be "
-                "downloaded here. If this is a free public MX Player video without DRM, try again; "
-                "otherwise this link cannot be downloaded.")
     if detect_platform(url) == "LinkedIn" and any(s in low for s in (
             "login", "log in", "cookies", "sign in", "403", "429", "not available")):
         return ("LinkedIn is asking for login for this video, so it cannot be downloaded here. "
@@ -238,36 +304,37 @@ def clean_error(e, url=""):
     if "drm" in low:
         return "This video is DRM-protected, so it cannot be downloaded."
     if "Unsupported URL" in msg:
-        return ("This link is not supported. Paste a YouTube, YouTube Shorts, Instagram, TikTok, "
-                "X (Twitter), LinkedIn, Facebook, or MX Player video link.")
+        return ("This link is not supported, or it has no public photo/video. Paste a YouTube, "
+                "YouTube Shorts, Instagram, Pinterest, TikTok, X (Twitter), LinkedIn, or any "
+                "public photo/video link. DRM-protected and login-only content cannot be downloaded.")
     return ("Could not fetch this link. Check that the link is correct and public, "
             "then try again.")
 
 # YouTube sometimes bot-blocks datacenter IPs for some player clients but not
-# others. Try clients one by one (no cookies/account) until one works.
-# Locally verified 2026-12-15: default and tv_embedded return full formats;
-# android/ios/tv/web_safari/mweb alone got the bot error on this network,
-# but they can behave differently on another IP, so they stay as fallbacks.
-# android_vr works but usually only low quality, so it is near the end.
+# others. Order (research, Dec 2026): mweb first because the bgutil PO-token
+# provider mainly helps mweb GVS requests; android_vr next (often passes
+# where web clients are bot-checked, sometimes lower quality); then the
+# current yt-dlp default clients (no pin, so yt-dlp updates apply); then
+# web_safari with Chrome impersonation, ios, android, tv. tv_embedded pin
+# removed: it no longer reliably returns formats and pinning old clients
+# hides yt-dlp's newer defaults. No cookies/account are used.
 YOUTUBE_ATTEMPTS = [
-    {"player_client": ["default", "tv_embedded"]},
-    {"player_client": ["mweb"]},  # PO-token (bgutil) mainly helps mweb GVS
-    {"player_client": ["tv_embedded"]},
-    {"player_client": ["tv"]},
-    {"player_client": ["android"]},
-    {"player_client": ["ios"]},
-    {"player_client": ["web_safari"]},
-    {"player_client": ["mweb"]},
+    {"player_client": ["mweb"]},        # + bgutil PO token when available
     {"player_client": ["android_vr"]},
+    {"player_client": ["default"]},
     {"player_client": ["web_safari"], "impersonate": True},
-    {"player_client": ["tv_embedded"], "impersonate": True},
+    {"player_client": ["ios"]},
+    {"player_client": ["android"]},
+    {"player_client": ["tv"]},
+    {"player_client": ["web_safari"]},
 ]
 
 def _is_retryable_youtube_error(e):
     low = str(e).lower()
     return any(s in low for s in (
         "sign in to confirm", "not a bot", "no video formats",
-        "page needs to be reloaded", "drm protected", "403", "429"))
+        "page needs to be reloaded", "drm protected", "403", "429",
+        "requested format is not available"))
 
 
 # ---- YouTube fallback via public Invidious instances ----
@@ -300,7 +367,7 @@ DEFAULT_PIPED = [
 def youtube_video_id(url):
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if host.endswith("youtu.be"):
+    if _host_is(host, "youtu.be"):
         return parsed.path.strip("/").split("/")[0] or None
     m = re.search(r"/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{6,})", parsed.path or "")
     if m:
@@ -906,16 +973,27 @@ def invidious_download(url, base_opts):
 
 
 def extract_with_fallback(url, base_opts, download=False):
+    """Queued extract: max 2 jobs at once, others wait up to 90s."""
+    if not _EXTRACT_SEMAPHORE.acquire(timeout=90):
+        raise RuntimeError("Server is busy with other downloads. Please try again in a minute.")
+    try:
+        return _extract_with_fallback_inner(url, base_opts, download=download)
+    finally:
+        _EXTRACT_SEMAPHORE.release()
+
+def _extract_with_fallback_inner(url, base_opts, download=False):
     """extract_info with YouTube player-client fallback; other platforms once."""
     if not is_youtube(detect_platform(url)):
-        with yt_dlp.YoutubeDL(base_opts) as ydl:
+        opts = apply_yt_dlp_common_opts(dict(base_opts))
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=download)
             filename = ydl.prepare_filename(info) if download else None
         return info, filename
     last_error = None
     invidious_tried = False
+    poor_info = None  # 360p-only result kept as last resort (see below)
     for attempt_index, attempt in enumerate(YOUTUBE_ATTEMPTS):
-        opts = dict(base_opts)
+        opts = apply_yt_dlp_common_opts(dict(base_opts), youtube=True)
         opts.setdefault("socket_timeout", 20)
         extractor_args = {"youtube": {"player_client": attempt["player_client"]}}
         pot_url = os.environ.get("BGUTIL_POT_URL", "").strip()
@@ -933,6 +1011,19 @@ def extract_with_fallback(url, base_opts, download=False):
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=download)
                 filename = ydl.prepare_filename(info) if download else None
+            # Quality gate: mweb/android_vr without a working PO token
+            # often succeed with only format 18 (360p combined). Serving
+            # that immediately would hide full qualities another client
+            # can get, so keep it as a last resort and keep trying.
+            if not download:
+                heights = [f.get("height") or 0 for f in info.get("formats") or []
+                           if f.get("vcodec") not in (None, "none")]
+                if heights and max(heights) <= 360 and attempt_index < len(YOUTUBE_ATTEMPTS) - 1:
+                    if poor_info is None:
+                        poor_info = info
+                    log.info("youtube client=%s only %sp, trying next client",
+                             attempt["player_client"], max(heights))
+                    continue
             log.info("youtube yt-dlp OK client=%s download=%s",
                      attempt["player_client"], download)
             return info, filename
@@ -945,7 +1036,7 @@ def extract_with_fallback(url, base_opts, download=False):
             # After the strongest clients fail with a bot block, try the
             # Invidious fallback ONCE (previously it was retried after every
             # remaining client, multiplying timeouts and hiding the cause).
-            if attempt_index >= 2 and not invidious_tried:
+            if attempt_index >= 1 and not invidious_tried:
                 invidious_tried = True
                 try:
                     if download:
@@ -960,6 +1051,9 @@ def extract_with_fallback(url, base_opts, download=False):
             return invidious_info(url), None
         except Exception as inv_e:
             log.warning("invidious fallback failed: %s", inv_e)
+    if poor_info is not None and not download:
+        log.info("youtube serving 360p-only last-resort result")
+        return poor_info, None
     raise last_error
 
 
@@ -1098,6 +1192,83 @@ def youtube_blocked_fallback(url, platform):
         "_fallback": "youtube-oembed-timedtext",
     }
 
+
+# ---- Generic any-website photo/video fallback (incl. Pinterest photos) ----
+# yt-dlp's Pinterest extractor only returns video pins ("No video formats
+# found" for photo pins) and generic sites may expose only og:image /
+# og:video. This fallback reads public page metadata only: direct media
+# URLs, og:video, og:image, twitter:image. No login, no DRM bypass.
+_MEDIA_EXTS = {".mp4": "video", ".webm": "video", ".mov": "video",
+               ".m4v": "video", ".jpg": "photo", ".jpeg": "photo",
+               ".png": "photo", ".webp": "photo", ".gif": "photo"}
+
+def _meta_content(page, prop):
+    for m in re.finditer(r"<meta\b[^>]*>", page, re.I):
+        tag = m.group(0)
+        if re.search(r'(?:property|name)\s*=\s*["\']' + re.escape(prop) + r'["\']', tag, re.I):
+            cm = re.search(r'content\s*=\s*["\']([^"\']*)["\']', tag, re.I)
+            if cm:
+                return html.unescape(cm.group(1)).strip()
+    return None
+
+def _upgrade_pinimg(url):
+    # Pinterest og:image is usually 736x; originals is the full photo.
+    if url and "i.pinimg.com" in url:
+        return re.sub(r"i\.pinimg\.com/\d+x/", "i.pinimg.com/originals/", url)
+    return url
+
+def generic_media_info(url, platform):
+    """Synthetic info dict from direct media URL or og: metadata, or None."""
+    path = (urlparse(url).path or "").lower()
+    ext = next((e for e in _MEDIA_EXTS if path.endswith(e)), None)
+    if ext:
+        kind = _MEDIA_EXTS[ext]
+        name = os.path.basename(urlparse(url).path) or "media"
+        info = {"id": None, "title": name, "uploader": None, "duration": None,
+                "thumbnail": url if kind == "photo" else None,
+                "thumbnails": [{"url": url}] if kind == "photo" else [],
+                "formats": [], "extractor_key": "DirectMedia",
+                "_media_type": kind, "_photo_url": url if kind == "photo" else None}
+        if kind == "video":
+            info["formats"] = [{"format_id": "direct", "ext": ext[1:],
+                                "url": url, "vcodec": None, "acodec": None,
+                                "protocol": "https"}]
+        return info
+    try:
+        page = _fetch_text_direct(url, timeout=20)[:2000000]
+    except Exception as e:
+        log.warning("generic fallback fetch failed url=%s err=%s", url[:100], e)
+        return None
+    if not page:
+        return None
+    from urllib.parse import urljoin
+    title = _meta_content(page, "og:title") or _meta_content(page, "twitter:title")
+    if not title:
+        tm = re.search(r"<title[^>]*>(.*?)</title>", page, re.I | re.S)
+        title = html.unescape(re.sub(r"\s+", " ", tm.group(1)).strip()) if tm else None
+    image = (_meta_content(page, "og:image") or _meta_content(page, "twitter:image")
+             or _meta_content(page, "twitter:image:src"))
+    video = (_meta_content(page, "og:video:secure_url")
+             or _meta_content(page, "og:video:url")
+             or _meta_content(page, "og:video")
+             or _meta_content(page, "twitter:player:stream"))
+    image = _upgrade_pinimg(urljoin(url, image)) if image else None
+    video = urljoin(url, video) if video else None
+    if not image and not video:
+        return None
+    formats = []
+    if video:
+        vext = next((e[1:] for e in (".mp4", ".webm", ".mov", ".m4v")
+                     if urlparse(video).path.lower().endswith(e)), "mp4")
+        formats = [{"format_id": "og-video", "ext": vext, "url": video,
+                    "vcodec": None, "acodec": None, "protocol": "https"}]
+    return {"id": None, "title": title or f"{platform} media",
+            "uploader": None, "duration": None, "thumbnail": image,
+            "thumbnails": [{"url": image}] if image else [],
+            "formats": formats, "extractor_key": "GenericMeta",
+            "_media_type": "video" if video else "photo",
+            "_photo_url": image}
+
 @app.route("/api/diag/youtube")
 def api_diag_youtube():
     """Live diagnosis: which Invidious instances answer from THIS server IP."""
@@ -1126,6 +1297,9 @@ def api_diag_youtube():
                                 "resolve_source": source}})
     return jsonify(video=vid, bgutil_pot_url=bool(
         os.environ.get("BGUTIL_POT_URL")),
+        yt_dlp_version=yt_dlp.version.__version__,
+        js_runtimes={k: v.get("path") for k, v in js_runtimes_opt().items()},
+        youtube_attempts=[a["player_client"] for a in YOUTUBE_ATTEMPTS],
         note="ipv4.via=ipv4-direct means A-record connect with hostname "
              "SNI/Host (Render has no IPv6 route; dual-stack hosts "
              "otherwise fail Errno 101)",
@@ -1147,16 +1321,25 @@ def api_info():
     if not url.startswith("http"):
         return jsonify(error="Paste a valid video link first."), 400
     platform = detect_platform(url)
+    if info_rate_limited(request.remote_addr or "unknown"):
+        return jsonify(error="Please wait a second and try again.",
+                       platform=platform), 429
     try:
         info = get_info(url)
     except Exception as e:
-        if is_youtube(platform):
+        if not is_youtube(platform):
+            info = generic_media_info(url, platform)
+            if not info:
+                return jsonify(error=clean_error(e, url), platform=platform), 400
+            log.info("generic media fallback platform=%s type=%s",
+                     platform, info.get("_media_type"))
+        elif is_youtube(platform):
             fb = youtube_blocked_fallback(url, platform)
             if fb:
                 log.warning("youtube blocked fallback served vid=%s", fb["id"])
                 return jsonify(**{k: v for k, v in fb.items()
                                   if not k.startswith("_")})
-        return jsonify(error=clean_error(e, url), platform=platform), 400
+            return jsonify(error=clean_error(e, url), platform=platform), 400
     # One entry per resolution, prefer H.264 (plays everywhere) at same size.
     by_size = {}
     for f in info.get("formats") or []:
@@ -1250,6 +1433,8 @@ def api_info():
         embed_url=(f"https://www.youtube.com/embed/{info['id']}"
                    if is_youtube(platform) and info.get("id") else None),
         download_blocked=False, blocked_note=None,
+        media_type=info.get("_media_type") or ("video" if qualities else "photo"),
+        photo_url=info.get("_photo_url") or thumb,
         **transcript_meta(info),
     )
 
@@ -1352,17 +1537,20 @@ def api_download():
         return Response(content, mimetype="text/plain; charset=utf-8", headers={
             "Content-Disposition":
                 f"attachment; filename*=UTF-8''{quote(fname)}"})
-    if kind in ("thumbnail", "cover"):
+    if kind in ("thumbnail", "cover", "photo"):
         try:
             try:
                 info = get_info(url)
             except Exception:
-                if not (is_youtube(platform) and youtube_video_id(url)):
-                    raise
-                vid = youtube_video_id(url)
-                info = {"id": vid, "thumbnails": [
-                    {"url": f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg"},
-                    {"url": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg"}]}
+                if is_youtube(platform) and youtube_video_id(url):
+                    vid = youtube_video_id(url)
+                    info = {"id": vid, "thumbnails": [
+                        {"url": f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg"},
+                        {"url": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg"}]}
+                else:
+                    info = generic_media_info(url, platform)
+                    if not info:
+                        raise
             # Instagram: yt-dlp thumbnail list, biggest (reel cover) first.
             candidates = best_thumbnails(info)
             if not candidates:
@@ -1390,7 +1578,9 @@ def api_download():
                     continue
             if not data:
                 return "Cover image download failed.", 502
-            fname = "reel-cover.jpg" if platform == "Instagram" else "thumbnail.jpg"
+            fname = ("reel-cover.jpg" if platform == "Instagram"
+                     else "photo.jpg" if kind == "photo" or platform == "Pinterest"
+                     else "thumbnail.jpg")
             tmp = os.path.join(tempfile.gettempdir(), fname)
             with open(tmp, "wb") as fh:
                 fh.write(data)
@@ -1450,7 +1640,7 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Social Video Downloader - Free Video, Audio, Thumbnail and Transcript</title>
-<meta name="description" content="Paste a YouTube, Instagram Reel, TikTok, LinkedIn, X or Facebook link. Preview with sound and download video qualities, MP3 audio, thumbnail or cover, and transcript TXT or SRT. Free, no ads.">
+<meta name="description" content="Paste a YouTube, Instagram Reel, Pinterest, TikTok, LinkedIn, X or any public photo/video link. Preview with sound and download video qualities, MP3 audio, photo, thumbnail or cover, and transcript TXT or SRT. Free, no ads.">
 <style>
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
@@ -1593,13 +1783,13 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 <div class="hero" id="top"><div class="wrap">
 <span class="badge"><i></i> Free, unlimited downloads, no ads</span>
 <h1>Download Videos, Audio, Thumbnail and <span class="hl">Transcript</span> in <span class="hl2">One Click</span></h1>
-<p class="sub">Paste a YouTube, Instagram Reel, TikTok, LinkedIn, X or Facebook link. The platform is detected automatically, preview plays with sound, and you choose the quality you want.</p>
+<p class="sub">Paste a YouTube, Instagram Reel, Pinterest pin, TikTok, LinkedIn, X or any public photo/video link. The platform is detected automatically, preview plays with sound, and you choose the quality you want.</p>
 
 <div class="paste-card">
 <div class="row">
 <div class="input-box">
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-<input id="url" placeholder="Paste your video link here" oninput="showPlatform()" onkeydown="if(event.key==='Enter')fetchInfo()">
+<input id="url" placeholder="Paste your video or photo link here" oninput="showPlatform()" onkeydown="if(event.key==='Enter')fetchInfo()">
 <button class="paste-btn" type="button" onclick="pasteLink()">Paste</button>
 </div>
 <button id="fetch" onclick="fetchInfo()">Fetch Video</button>
@@ -1609,7 +1799,7 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 <div class="err" id="err"></div>
 
 <div class="platforms">
-<span>YouTube</span><span>YouTube Shorts</span><span>Instagram Reels</span><span>TikTok</span><span>X (Twitter)</span><span>LinkedIn</span><span>Facebook</span><span>MX Player</span>
+<span>YouTube</span><span>YouTube Shorts</span><span>Instagram Reels</span><span>TikTok</span><span>X (Twitter)</span><span>LinkedIn</span><span>Pinterest</span><span>Any Website Photo/Video</span>
 </div>
 <div class="trust">
 <span><b>&#10003;</b> No sign up</span>
@@ -1667,7 +1857,7 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 <div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg></div>
 <h3>Preview With Sound</h3><p>Watch and hear the video right here before downloading, so you always save the right file.</p></div>
 <div class="feature"><div class="icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></div>
-<h3>Auto Platform Detection</h3><p>Paste any supported link and the site recognises YouTube, Shorts, Instagram, TikTok, LinkedIn, X, Facebook or MX Player by itself.</p></div>
+<h3>Auto Platform Detection</h3><p>Paste any supported link and the site recognises YouTube, Shorts, Instagram, Pinterest, TikTok, LinkedIn, X and other websites by itself.</p></div>
 </div>
 </div></section>
 
@@ -1693,8 +1883,8 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 <div><b>TikTok</b><span>Video, MP3, cover</span></div>
 <div><b>LinkedIn</b><span>Public video, MP3, cover</span></div>
 <div><b>X (Twitter)</b><span>Video, MP3, cover</span></div>
-<div><b>Facebook</b><span>Public video, MP3, cover</span></div>
-<div><b>MX Player</b><span>Detected, DRM videos blocked</span></div>
+<div><b>Pinterest</b><span>Photo and video pins, MP3, photo</span></div>
+<div><b>Any Website</b><span>Public photo/video where available, incl. VFX sites</span></div>
 </div>
 </div></section>
 
@@ -1705,18 +1895,18 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 <details><summary>Is this downloader really free?</summary><p>Yes. Downloads are free and unlimited, with no ads, no paywall and no sign up.</p></details>
 <details><summary>How do I download only the audio?</summary><p>Paste the link, press Fetch Video, then choose MP3 320, 192, 128 or 64 kbps under Audio Quality. 320 kbps is the clearest sound, 64 kbps is the smallest file.</p></details>
 <details><summary>How do I get the transcript of a video?</summary><p>After fetching, use Download Transcript TXT for plain text or SRT for subtitles with timestamps. Transcript works when the video has subtitles or automatic captions, which many YouTube videos have.</p></details>
-<details><summary>Why did my link not work?</summary><p>Private videos, age-restricted videos, login-only posts and DRM-protected videos, like most MX Player content, cannot be downloaded. Try a public link, and check the link is copied fully.</p></details>
+<details><summary>Why did my link not work?</summary><p>Private videos, age-restricted videos, login-only posts and DRM-protected videos cannot be downloaded. Try a public link, and check the link is copied fully.</p></details>
 <details><summary>Does it work on my phone?</summary><p>Yes. Open this page in your phone browser, paste the link, and download. No app installation is needed.</p></details>
 <details><summary>What should I download?</summary><p>Download only your own videos or content you have permission to download. Respect the creator and the platform rules.</p></details>
 </div>
-<p class="note">Note: Download only your own videos or content you have permission to download. Private, age-restricted, login-only and DRM-protected videos cannot be downloaded. MX Player videos are usually DRM-protected, and LinkedIn or Instagram may ask for login on some videos. Large videos take time, please wait after clicking download.</p>
+<p class="note">Note: Download only your own videos or content you have permission to download. Private, age-restricted, login-only and DRM-protected videos cannot be downloaded. LinkedIn, Instagram or Pinterest may ask for login on some content. Large videos take time, please wait after clicking download.</p>
 </div></section>
 
 <footer><div class="wrap">
 <div class="foot">
 <div>
 <a class="logo" href="#top"><span class="logo-mark">S</span><span>Social Video Downloader</span></a>
-<p>Free video, MP3 audio, thumbnail and transcript downloader for YouTube, Instagram Reels, TikTok, LinkedIn, X and Facebook links.</p>
+<p>Free video, MP3 audio, thumbnail and transcript downloader for YouTube, Instagram Reels, Pinterest, TikTok, LinkedIn, X and any public photo/video link.</p>
 </div>
 <div class="foot-links">
 <div><b>Site</b><a href="#features">Features</a><a href="#how">How It Works</a><a href="#platforms">Platforms</a><a href="#faq">FAQ</a></div>
@@ -1730,18 +1920,20 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 let current="";
 function detectPlatform(u){
  try{var x=new URL(u),h=x.hostname.toLowerCase();}catch(e){return "";}
- if(h.endsWith('youtube.com')||h.endsWith('youtu.be'))return x.pathname.indexOf('/shorts/')===0?'YouTube Shorts':'YouTube';
- if(h.endsWith('instagram.com'))return 'Instagram';
- if(h.endsWith('facebook.com')||h.endsWith('fb.watch'))return 'Facebook';
- if(h.endsWith('x.com')||h.endsWith('twitter.com'))return 'X (Twitter)';
- if(h.endsWith('tiktok.com'))return 'TikTok';
- if(h.endsWith('linkedin.com'))return 'LinkedIn';
- if(h.endsWith('mxplayer.in')||h.endsWith('mxplay.com'))return 'MX Player';
- return 'Other';
+ if((h==='youtube.com'||h.endsWith('.youtube.com'))||h.endsWith('youtu.be'))return x.pathname.indexOf('/shorts/')===0?'YouTube Shorts':'YouTube';
+ if((h==='instagram.com'||h.endsWith('.instagram.com')))return 'Instagram';
+ if((h==='pinterest.com'||h.endsWith('.pinterest.com'))||h==='pin.it'||h.indexOf('.pinterest.')>-1)return 'Pinterest';
+ if((h==='x.com'||h.endsWith('.x.com'))||h.endsWith('twitter.com'))return 'X (Twitter)';
+ if((h==='tiktok.com'||h.endsWith('.tiktok.com')))return 'TikTok';
+ if((h==='linkedin.com'||h.endsWith('.linkedin.com')))return 'LinkedIn';
+ if(h.endsWith('vimeo.com'))return 'Vimeo';
+ if(h.endsWith('dailymotion.com'))return 'Dailymotion';
+ if(h.endsWith('reddit.com'))return 'Reddit';
+ return 'Other Website';
 }
 function showPlatform(){
  var u=document.getElementById('url').value.trim(),p=u?detectPlatform(u):'';
- document.getElementById('platform').textContent=p?('Platform detected: '+p+(p==='Instagram'?' (Reel video + audio + reel cover)':(p==='YouTube'||p==='YouTube Shorts')?' (video + audio + thumbnail + transcript)':p==='MX Player'?' (DRM or login videos cannot be downloaded)':'')):'';
+ document.getElementById('platform').textContent=p?('Platform detected: '+p+(p==='Instagram'?' (Reel video + audio + reel cover)':(p==='YouTube'||p==='YouTube Shorts')?' (video + audio + thumbnail + transcript)':p==='Pinterest'?' (photo + video pins)':p==='Other Website'?' (public photo/video, if available)':'')):'';
 }
 async function pasteLink(){
  try{
@@ -1781,15 +1973,19 @@ async function fetchInfo(){
   const q='?url='+encodeURIComponent(url);
   document.getElementById('videoGroupTitle').textContent=ig?'Reel Video Quality':'Video Quality';
   document.getElementById('audioGroupTitle').textContent=ig?'Reel Audio Quality':'Audio Quality';
-  document.getElementById('coverGroupTitle').textContent=ig?'Reel Cover':'Thumbnail';
+  document.getElementById('coverGroupTitle').textContent=d.cover_label||(ig?'Reel Cover':'Thumbnail');
   var vb=document.getElementById('videoBtns');vb.innerHTML='';
-  if(d.download_blocked){
+  var isPhoto=d.media_type==='photo';
+  if(isPhoto){
+    document.getElementById('videoGroupTitle').textContent='Photo';
+    var pa=document.createElement('a');pa.className='v';pa.textContent='Download Photo';pa.title='Download photo in full quality';pa.href='/api/download'+q+'&kind=photo';pa.style.gridColumn='1/-1';vb.appendChild(pa);
+  }else if(d.download_blocked){
     var na=document.createElement('a');na.className='v';na.textContent='Video download blocked on this server';na.href='#';na.style.opacity='.45';na.style.pointerEvents='none';na.style.gridColumn='1/-1';vb.appendChild(na);
   }else{
     var best=document.createElement('a');best.className='v';best.textContent='Best Quality';best.title='Download video in best quality';best.href='/api/download'+q+'&kind=video';vb.appendChild(best);
     qs.slice().reverse().forEach(function(item){var a=document.createElement('a');a.className='v';a.textContent=item.label+'p';a.title='Download video '+item.label+'p';a.href='/api/download'+q+'&kind=video&label='+item.label+(item.format_id?'&format_id='+encodeURIComponent(item.format_id):'&height='+item.height);vb.appendChild(a);});
   }
-  [320,192,128,64].forEach(function(k){var el=document.getElementById('dlAudio'+k);el.textContent='MP3 '+k+' kbps';el.title='Download audio MP3 '+k+' kbps';el.href='/api/download'+q+'&kind=audio&quality='+k;el.style.opacity=d.download_blocked?'.45':'';el.style.pointerEvents=d.download_blocked?'none':'';});
+  [320,192,128,64].forEach(function(k){var el=document.getElementById('dlAudio'+k);el.textContent='MP3 '+k+' kbps';el.title='Download audio MP3 '+k+' kbps';el.href='/api/download'+q+'&kind=audio&quality='+k;el.style.opacity=(d.download_blocked||isPhoto)?'.45':'';el.style.pointerEvents=(d.download_blocked||isPhoto)?'none':'';});
   var th=document.getElementById('dlThumb');th.textContent='Download '+(d.cover_label||'Thumbnail');th.href='/api/download'+q+'&kind=cover';
   var tm=document.getElementById('transcriptMeta');
   var tt=document.getElementById('dlTranscriptTxt'),ts=document.getElementById('dlTranscriptSrt');
@@ -1799,7 +1995,7 @@ async function fetchInfo(){
     tm.textContent='Transcript available: '+(d.transcript_language||'')+' ('+(d.transcript_source||'Captions')+')';
     tt.style.opacity='';tt.style.pointerEvents='';ts.style.opacity='';ts.style.pointerEvents='';
   }else{
-    tm.textContent='No transcript or captions are available for this video.';
+    tm.textContent=isPhoto?'Transcript is for videos with captions.':'No transcript or captions are available for this video.';
     tt.style.opacity='.45';tt.style.pointerEvents='none';ts.style.opacity='.45';ts.style.pointerEvents='none';
   }
   card.style.display='block';

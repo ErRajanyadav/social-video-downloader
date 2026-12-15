@@ -1,4 +1,8 @@
 flask
-yt-dlp[default,curl-cffi]
+# Latest yt-dlp. [default] pulls the matching yt-dlp-ejs challenge-solver
+# scripts (required for full YouTube formats); [deno] installs the Deno
+# JS runtime yt-dlp enables by default (Node 22+ is also enabled in code
+# when present, e.g. in Docker). curl-cffi enables Chrome impersonation.
+yt-dlp[default,curl-cffi,deno]>=2026.12.12
 bgutil-ytdlp-pot-provider==2.0.2
 gunicorn

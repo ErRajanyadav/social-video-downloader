@@ -1,10 +1,10 @@
 # Social Video Downloader
 
-Paste a link; the platform is detected automatically (YouTube, YouTube Shorts, Instagram, TikTok, X (Twitter), LinkedIn, Facebook, MX Player, other) and buttons change accordingly:
+Paste a link; the platform is detected automatically (YouTube, YouTube Shorts, Instagram, Pinterest, TikTok, X (Twitter), LinkedIn, and any public photo/video website) and buttons change accordingly:
 - YouTube / YouTube Shorts: video qualities low to high (MP4, with audio), separate MP3 audio (320/192/128/64 kbps), thumbnail (JPG, highest quality)
 - Instagram Reels: full reel video in available qualities, separate MP3 audio (320/192/128/64 kbps), reel cover image (JPG)
-- TikTok / X (Twitter) / LinkedIn / Facebook / other: video qualities, MP3 audio, cover/thumbnail where available. Public LinkedIn videos work in many cases; login-only LinkedIn videos cannot be downloaded.
-- MX Player: detected, but MX Player videos are usually DRM-protected or login-only and cannot be downloaded; the app shows a clear message.
+- Pinterest: photo pins (full-quality photo download) and video pins (video qualities, MP3 audio, photo).
+- TikTok / X (Twitter) / LinkedIn / any other website: video qualities, MP3 audio, photo/cover where the public page exposes it (yt-dlp generic extractor, direct media links, og:video/og:image). Public LinkedIn videos work in many cases; login-only videos cannot be downloaded. DRM-protected content cannot be downloaded.
 
 After Fetch, a playable preview WITH SOUND (reel/video player with cover poster) shows before download. Video-only streams are never used for preview: Instagram uses its combined progressive MP4, and YouTube (separate video/audio streams) previews through a server endpoint that merges video+audio with ffmpeg. If no sound preview is possible, the cover/thumbnail image shows instead.
 
@@ -12,7 +12,7 @@ Transcript: under the Transcript section, Download Transcript TXT (plain text) o
 
 Free of cost, unlimited downloads, no ads, no paywall.
 
-Public Instagram reels work without login in most cases. Reels from private accounts, or reels Instagram asks login for, cannot be downloaded and the app shows a clear message. Private and age-restricted YouTube videos cannot be downloaded. Platforms can still rate-limit or block some downloads from their side. YouTube sometimes bot-blocks datacenter server IPs; the app automatically tries several YouTube player clients (default, tv_embedded, tv, android, ios, web_safari, mweb, android_vr) without any account or cookies, and shows a clear message if YouTube still blocks the server.
+Public Instagram reels work without login in most cases. Reels from private accounts, or reels Instagram asks login for, cannot be downloaded and the app shows a clear message. Private and age-restricted YouTube videos cannot be downloaded. Platforms can still rate-limit or block some downloads from their side. YouTube sometimes bot-blocks datacenter server IPs; the app automatically tries several YouTube player clients (mweb with PO token, android_vr, default, web_safari, ios, android, tv) without any account or cookies, and shows a clear message if YouTube still blocks the server.
 
 Download only your own videos or content you have permission to download.
 
@@ -43,7 +43,7 @@ python app.py
 
 - Private video: cannot download.
 - Age-restricted video: needs YouTube sign-in, cannot download here.
-- Instagram reel says login required: that reel/account is not public for anonymous download; try a public reel. Facebook login-only posts may also fail.
+- Instagram reel says login required: that reel/account is not public for anonymous download; try a public reel.
 - Update yt-dlp: `venv\Scripts\pip install -U yt-dlp`
 
 ## YouTube fallback (live server)
@@ -124,3 +124,40 @@ result instead of only an error, with no YouTube API key needed:
   audio download is blocked on this server right now; thumbnail and
   transcript sections stay active. YouTube video download works in the
   laptop version.
+
+## Research fixes (15 Dec 2026, evening)
+
+- yt-dlp latest with `yt-dlp[default,curl-cffi,deno]`: `[default]` pulls the
+  matching yt-dlp-ejs challenge-solver scripts, `[deno]` installs the Deno
+  JavaScript runtime yt-dlp enables by default. Docker also ships Node 22+
+  (for the bgutil PO-token server), and app.py now explicitly enables both
+  deno and node via `js_runtimes` (previously Node was present but never
+  enabled for yt-dlp, so YouTube JS challenges could not be solved).
+  `remote_components: ejs:github` is allowed only as a safety net.
+- YouTube player-client order: mweb first (bgutil PO token mainly helps
+  mweb), then android_vr, then yt-dlp default clients, web_safari with
+  Chrome impersonation, ios, android, tv. The old tv_embedded pin is removed.
+- Gentle pacing: sleep between YouTube requests, 1-3s before downloads,
+  single concurrent fragment, max 2 extraction/download jobs at once
+  (queue), and a simple per-IP fetch rate limit.
+- YouTube blocked fallback kept: oEmbed title, thumbnail download, iframe
+  embed preview, timedtext transcript attempt.
+- Honest limit: these fixes solve the JS-challenge/format problem, not an
+  IP reputation block. If YouTube still bot-blocks the live server IP, the
+  remaining options are cookies from a throwaway account (account risk),
+  a residential proxy (paid), a different host/IP, or the laptop/home-IP
+  version. A YouTube Data API key does not provide downloads.
+
+## Pinterest and any-website photo/video (15 Dec 2026)
+
+- Pinterest detection (pinterest.com, regional domains, pin.it): video pins
+  via yt-dlp's Pinterest extractor (qualities, MP3, photo); photo pins via
+  og:image upgraded to i.pinimg.com/originals full quality, with a
+  Download Photo button.
+- Any other public website link (including VFX/stock/video sites): yt-dlp
+  generic extractor first, then direct media URL (.mp4/.webm/.mov/.jpg/
+  .png/.webp/.gif) and og:video / og:image / twitter:image metadata
+  fallback. Only public media works; login-only and DRM-protected content
+  cannot be downloaded and is not promised.
+- Facebook and MX Player removed from the website UI, chips and supported
+  list at Raj Sir's request.
