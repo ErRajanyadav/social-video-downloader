@@ -60,14 +60,26 @@ Limits: this is best-effort. Public instances can rate-limit, go offline, or
 be blocked by YouTube themselves, in which case YouTube may still fail on the
 live server while working in the laptop version. Cobalt public APIs require
 auth/Turnstile and Piped public APIs were mostly down or bot-blocked when
-tested on 15 Dec 2026, so they are not used.
+tested on 15 Dec 2026; a few Piped APIs are still raced as last resorts
+(override with PIPED_INSTANCES).
+
+IPv4 fix (15 Dec 2026): the live diag showed yt.chocolatemoo53.com failing
+with Errno 101 Network unreachable. That host is dual-stack (A + AAAA) and
+Render has no IPv6 route, so Python picked the unreachable IPv6 address.
+The app now resolves only A records (AF_INET, DNS-over-HTTPS fallback) and
+connects over IPv4 while keeping TLS SNI and Host set to the real hostname,
+for Invidious/Piped APIs, captions, thumbnails and stream downloads, with
+plain urllib as fallback. If a direct googlevideo stream download fails, it
+retries through the Invidious instance proxy (/latest_version?local=true).
 
 ## Live YouTube block: diagnosis (15 Dec 2026)
 
 If YouTube works on laptop but not on the live Render site, open:
 `https://social-video-downloader-88o0.onrender.com/api/diag/youtube?v=jNQXAC9IVRw`
-It reports, from the server IP itself, which Invidious instances answer
-(ok / HTTP 403 / timeout) and whether the bgutil PO-token provider is on.
+It reports, from the server IP itself, which Invidious/Piped instances answer
+(ok / HTTP 403 / timeout), the IPv4 address used for each
+(ipv4.via = ipv4-direct on Render), and whether the bgutil PO-token
+provider is on.
 Server logs (Render dashboard) now log every yt-dlp client failure and every
 Invidious instance failure instead of hiding them.
 

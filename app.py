@@ -1,4 +1,4 @@
-import html, json, logging, os, re, ssl, subprocess, sys, tempfile, time, urllib.request
+import base64, gzip, html, http.client, json, logging, os, re, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote, urlparse
 from flask import Flask, request, jsonify, send_file, Response
@@ -82,6 +82,14 @@ def transcript_meta(info):
             "transcript_source": track["source"]}
 
 def _fetch_text(url):
+    # Captions may live on dual-stack hosts (Invidious/googlevideo); force
+    # IPv4 first so Render (no IPv6 route) does not die with Errno 101.
+    try:
+        _status, _headers, body, _diag = _https_get_ipv4(
+            url, {"User-Agent": "Mozilla/5.0"}, timeout=30)
+        return body.decode("utf-8", "replace")
+    except Exception:
+        pass
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -276,7 +284,17 @@ DEFAULT_INVIDIOUS = [
     "https://yt.chocolatemoo53.com",      # only official-list instance with API open (Dec 2026)
     "https://invidious.tiekoetter.com",   # official list; API flag off, tried anyway
     "https://invidious.nerdvpn.de",       # official list; API flag off, tried anyway
-    "https://inv.nadeko.net",             # official list; CAPTCHA, usually 403, tried last
+    "https://inv.nadeko.net",             # official list; endpoint disabled/CAPTCHA, tried last
+]
+# Piped public APIs tested 15 Dec 2026: most down (502/521/410) and
+# pipedapi.ducks.party answered but YouTube bot-blocked ITS IP. Kept as
+# last-resort racers anyway: a different instance IP may pass later, and
+# all of them are dual-stack, so the IPv4-forced client below applies.
+DEFAULT_PIPED = [
+    "https://pipedapi.ducks.party",
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.leptons.xyz",
+    "https://pipedapi.reallyaweso.me",
 ]
 
 def youtube_video_id(url):
@@ -300,10 +318,266 @@ BROWSER_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+# ---- IPv4-forced HTTPS client ----
+# Render live diag 15 Dec 2026: yt.chocolatemoo53.com failed with
+# "URLError Errno 101 Network unreachable". That host (and tiekoetter,
+# nerdvpn, nadeko, pipedapi.*) is dual-stack: A + AAAA both published.
+# Render free instances have no IPv6 route, and Python/urllib happily
+# picks the AAAA address first, so every Invidious call died before TLS
+# even though a perfectly good A record exists (chocolatemoo53 A =
+# 207.241.173.117, AAAA = 2602:fb54:1400::35 at diag time).
+# Fix: resolve ONLY A records (getaddrinfo AF_INET, DNS-over-HTTPS as
+# fallback), connect to that IPv4 address, but keep TLS SNI and the
+# HTTP Host header set to the real hostname so virtual hosting and
+# certificate validation work exactly as normal. If an https_proxy is
+# configured (laptop/sandbox), tunnel with CONNECT to the IPv4 address
+# first, then fall back to CONNECT hostname. Callers fall back to plain
+# urllib if the IPv4 path fails for any other reason.
+_A_CACHE = {}
+_A_CACHE_LOCK = threading.Lock()
+_LAST_HTTP_DIAG = {}
+
+def _doh_a_records(host):
+    """A records via DNS-over-HTTPS (Cloudflare, then Google)."""
+    for url in (f"https://cloudflare-dns.com/dns-query?name={host}&type=A",
+                f"https://dns.google/resolve?name={host}&type=A"):
+        try:
+            req = urllib.request.Request(
+                url, headers={"accept": "application/dns-json",
+                              "User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            ips = [a["data"] for a in data.get("Answer") or []
+                   if a.get("type") == 1 and a.get("data")]
+            if ips:
+                return ips
+        except Exception as e:
+            log.warning("DoH A lookup failed host=%s via=%s err=%s",
+                        host, url.split("/")[2], e)
+    return []
+
+def resolve_ipv4(host, force_doh=False):
+    """IPv4 addresses for host: AF_INET resolver first, DoH fallback."""
+    now = time.time()
+    with _A_CACHE_LOCK:
+        cached = _A_CACHE.get(host)
+    if cached and now - cached[0] < 600 and not force_doh:
+        return list(cached[1]), cached[2]
+    ips, source = [], "getaddrinfo-AF_INET"
+    if _proxy_for(host):
+        # Behind a proxy the local resolver may return split-horizon /
+        # intercept addresses (sandbox returns 198.18.x.x); the real A
+        # record from DoH is what CONNECT <ip> needs.
+        ips = _doh_a_records(host)
+        source = "dns-over-https"
+    if not ips and not force_doh:
+        try:
+            ips = sorted({info[4][0] for info in socket.getaddrinfo(
+                host, 443, socket.AF_INET, socket.SOCK_STREAM)})
+            source = "getaddrinfo-AF_INET"
+        except Exception as e:
+            log.warning("AF_INET resolve failed host=%s err=%s", host, e)
+    if not ips:
+        ips = _doh_a_records(host)
+        source = "dns-over-https"
+    if ips:
+        with _A_CACHE_LOCK:
+            _A_CACHE[host] = (now, list(ips), source)
+    return ips, source
+
+def _tls_context():
+    cafile = os.environ.get("SSL_CERT_FILE", "")
+    if cafile and os.path.exists(cafile):
+        return ssl.create_default_context(cafile=cafile)
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+def _proxy_for(host):
+    proxies = urllib.request.getproxies()
+    proxy = proxies.get("https") or proxies.get("http")
+    if not proxy:
+        return None
+    no_proxy = (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "")
+    if host.lower() in {x.strip().lower().lstrip(".")
+                         for x in no_proxy.split(",") if x.strip()}:
+        return None
+    return proxy
+
+def _connect_tls_ipv4(host, port, timeout):
+    """TLS socket to host via an IPv4 address, SNI = real hostname.
+
+    Returns (tls_socket, diag). Raises the last error if every A record
+    (and the DoH retry) fails.
+    """
+    ctx = _tls_context()
+    proxy = _proxy_for(host)
+    if proxy:
+        # Some egress proxies accept CONNECT <ip> but never complete TLS
+        # (sandbox MITM proxy does exactly this); fail fast to urllib.
+        timeout = min(timeout, 6)
+    errors = []
+    for force_doh in (False, True):
+        ips, source = resolve_ipv4(host, force_doh=force_doh)
+        if not ips:
+            errors.append(f"no A record for {host} ({source})")
+            continue
+        for ip in ips:
+            try:
+                if proxy:
+                    sock = _proxy_connect(proxy, ip, port, timeout)
+                    via = "ipv4-proxy-connect"
+                else:
+                    sock = socket.create_connection((ip, port), timeout=timeout)
+                    via = "ipv4-direct"
+                sock.settimeout(timeout)
+                tls = ctx.wrap_socket(sock, server_hostname=host)
+                diag = {"host": host, "ipv4": ip, "ipv4_all": ips,
+                        "resolve_source": source, "via": via, "sni": host}
+                _LAST_HTTP_DIAG[host] = diag
+                log.info("https ipv4 OK host=%s ip=%s via=%s source=%s",
+                         host, ip, via, source)
+                return tls, diag
+            except Exception as e:
+                errors.append(f"{ip}: {type(e).__name__}: {e}")
+                log.warning("https ipv4 FAIL host=%s ip=%s err=%s", host, ip, e)
+        # AF_INET addresses all failed: retry once with DoH A records
+        # (covers a stale/broken local resolver). If DoH gives the same
+        # list, the second pass is skipped by the cache check below.
+        if not force_doh:
+            doh_ips = _doh_a_records(host)
+            if not doh_ips or set(doh_ips) <= set(ips):
+                break
+            with _A_CACHE_LOCK:
+                _A_CACHE[host] = (time.time(), doh_ips, "dns-over-https")
+    diag = {"host": host, "ipv4": None, "via": "ipv4-failed",
+            "error": "; ".join(errors)[:300]}
+    _LAST_HTTP_DIAG[host] = diag
+    raise RuntimeError(f"IPv4 connect to {host} failed: " + "; ".join(errors))
+
+def _proxy_connect(proxy_url, target_host, target_port, timeout):
+    from urllib.parse import unquote
+    p = urlparse(proxy_url if "://" in proxy_url else "http://" + proxy_url)
+    raw = socket.create_connection((p.hostname, p.port or 3128), timeout=timeout)
+    auth = ""
+    if p.username:
+        cred = f"{unquote(p.username)}:{unquote(p.password or '')}"
+        auth = ("Proxy-Authorization: Basic "
+                + base64.b64encode(cred.encode()).decode() + "\r\n")
+    raw.sendall((f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+                 f"Host: {target_host}:{target_port}\r\n{auth}"
+                 "Proxy-Connection: Keep-Alive\r\n\r\n").encode())
+    resp = b""
+    while b"\r\n\r\n" not in resp and len(resp) < 16384:
+        chunk = raw.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    status = resp.split(b"\r\n", 1)[0].decode("utf-8", "replace")
+    if " 200" not in status:
+        raw.close()
+        raise RuntimeError(f"proxy CONNECT {target_host}:{target_port} -> {status}")
+    return raw
+
+def _https_open_ipv4(url, headers, timeout):
+    """Open an HTTPS GET over IPv4. Returns (response, conn, diag).
+
+    Follows redirects (each hop re-resolves IPv4). Raises RuntimeError
+    with the HTTP status on 4xx/5xx so callers can log e.g. 403.
+    """
+    current = url
+    for _hop in range(6):
+        parsed = urlparse(current)
+        if parsed.scheme not in ("https", "http"):
+            raise RuntimeError(f"unsupported scheme in {current[:80]}")
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        hdrs = dict(headers)
+        hdrs["Host"] = parsed.netloc
+        hdrs.setdefault("Accept-Encoding", "identity")
+        hdrs.setdefault("Connection", "close")
+        if parsed.scheme == "https":
+            tls, diag = _connect_tls_ipv4(host, port, min(timeout, 15))
+            tls.settimeout(timeout)
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+            conn.sock = tls
+        else:
+            ips, source = resolve_ipv4(host)
+            if not ips:
+                raise RuntimeError(f"no A record for {host}")
+            sock = socket.create_connection((ips[0], port), timeout=timeout)
+            diag = {"host": host, "ipv4": ips[0], "ipv4_all": ips,
+                    "resolve_source": source, "via": "ipv4-direct", "sni": None}
+            _LAST_HTTP_DIAG[host] = diag
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.sock = sock
+        try:
+            conn.request("GET", path, headers=hdrs)
+            resp = conn.getresponse()
+        except Exception:
+            conn.close()
+            raise
+        if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+            from urllib.parse import urljoin
+            current = urljoin(current, resp.getheader("Location"))
+            resp.read()
+            conn.close()
+            continue
+        if resp.status >= 400:
+            snippet = resp.read(200).decode("utf-8", "replace").strip()
+            conn.close()
+            raise RuntimeError(f"HTTP {resp.status} from {host} "
+                               f"(ipv4 {diag.get('ipv4')}) {snippet[:120]}")
+        return resp, conn, diag
+    raise RuntimeError(f"too many redirects for {url[:80]}")
+
+def _https_get_ipv4(url, headers, timeout=20):
+    """IPv4-forced GET, whole body. Returns (status, headers, body, diag)."""
+    for attempt in range(3):
+        resp, conn, diag = _https_open_ipv4(url, headers, timeout)
+        try:
+            try:
+                body = resp.read()
+            except http.client.IncompleteRead as e:
+                # Socket closed mid-body (seen via proxy CONNECT <ipv4>).
+                # Retry once on a fresh connection; keep the partial
+                # only if it is all we can get.
+                body = e.partial or b""
+                expected = e.expected or 0
+                log.warning("incomplete read url=%s bytes=%d expected~%d",
+                            url[:100], len(body), expected)
+                if attempt < 2:
+                    continue
+            if (resp.getheader("Content-Encoding") or "").lower() == "gzip":
+                body = gzip.decompress(body)
+            return resp.status, dict(resp.getheaders()), body, diag
+        finally:
+            conn.close()
+
 def _http_get_json(url, timeout=20):
     headers = dict(BROWSER_HEADERS)
     parsed = urlparse(url)
     headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
+    # IPv4 first: Render has no IPv6 route and these hosts are dual-stack
+    # (Errno 101). Plain urllib remains as fallback for networks where
+    # direct IPv4 is blocked but the normal path works (e.g. sandbox
+    # egress proxy, some laptops).
+    try:
+        _status, _hdrs, body, _diag = _https_get_ipv4(url, headers, timeout)
+        return json.loads(body.decode("utf-8", "replace"))
+    except RuntimeError as e:
+        if str(e).startswith("HTTP "):
+            raise  # real HTTP answer (403 etc.): no point retrying blind
+        log.warning("ipv4 json fetch failed url=%s err=%s; urllib fallback",
+                    url[:100], e)
+    except Exception as e:
+        log.warning("ipv4 json fetch failed url=%s err=%s; urllib fallback",
+                    url[:100], e)
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -318,7 +592,6 @@ def _http_get_json(url, timeout=20):
     except Exception as e:
         if "timed out" in str(e).lower() or "timeout" in str(e).lower():
             raise RuntimeError(f"{type(e).__name__}: {e}") from e
-        # Sandbox proxy CA quirk only; Render has normal CA bundle.
         try:
             import certifi
             ctx = ssl.create_default_context(cafile=certifi.where())
@@ -420,6 +693,65 @@ def _invidious_one(base, vid):
         "subtitles": subtitles, "automatic_captions": {},
         "extractor_key": "InvidiousFallback",
         "_fallback_source": base,
+        "_ipv4_diag": _LAST_HTTP_DIAG.get(urlparse(base).hostname),
+    }
+
+def _piped_instances():
+    env = os.environ.get("PIPED_INSTANCES", "").strip()
+    if env:
+        return [x.strip().rstrip("/") for x in env.split(",") if x.strip()]
+    return list(DEFAULT_PIPED)
+
+def _piped_one(base, vid):
+    d = _http_get_json(f"{base}/streams/{vid}", timeout=15)
+    if not isinstance(d, dict) or not d.get("title") or d.get("error"):
+        raise ValueError(f"empty Piped response from {base}: {str(d)[:160]}")
+    formats = []
+    for f in d.get("videoStreams") or []:
+        if not f.get("url"):
+            continue
+        codec = f.get("codec") or ""
+        formats.append({
+            "format_id": str(f.get("itag") or f.get("quality") or ""),
+            "url": f["url"], "ext": (f.get("format") or "mp4").lower(),
+            "width": f.get("width"), "height": f.get("height"),
+            "fps": f.get("fps"),
+            "vcodec": codec or "avc1",
+            "acodec": "none" if f.get("videoOnly") else "mp4a",
+            "tbr": (f.get("bitrate") or 0) / 1000 or None,
+            "protocol": "https"})
+    for f in d.get("audioStreams") or []:
+        if not f.get("url"):
+            continue
+        formats.append({
+            "format_id": str(f.get("itag") or f.get("quality") or ""),
+            "url": f["url"], "ext": (f.get("format") or "m4a").lower(),
+            "width": None, "height": None, "fps": None,
+            "vcodec": "none", "acodec": f.get("codec") or "mp4a",
+            "tbr": (f.get("bitrate") or 0) / 1000 or None,
+            "protocol": "https"})
+    if not formats:
+        raise ValueError(f"no stream URLs from {base}")
+    subtitles = {}
+    for c in d.get("subtitles") or []:
+        if c.get("url"):
+            lang = c.get("code") or "en"
+            subtitles.setdefault(lang, []).append(
+                {"url": c["url"], "ext": "vtt"})
+    thumb = d.get("thumbnailUrl")
+    log.info("piped OK %s video=%s formats=%d", base, vid, len(formats))
+    return {
+        "id": vid, "title": d.get("title"),
+        "uploader": d.get("uploader"), "channel": d.get("uploader"),
+        "duration": d.get("duration"),
+        "thumbnail": thumb,
+        "thumbnails": [{"url": thumb, "width": None, "height": None}]
+                       if thumb else [],
+        "formats": formats,
+        "subtitles": subtitles, "automatic_captions": {},
+        "extractor_key": "PipedFallback",
+        "_fallback_source": base,
+        "_ipv4_diag": _LAST_HTTP_DIAG.get(urlparse(base).hostname),
     }
 
 def invidious_info(url):
@@ -432,12 +764,12 @@ def invidious_info(url):
     vid = youtube_video_id(url)
     if not vid:
         raise ValueError("Could not read YouTube video ID from link")
-    instances = _invidious_instances()
+    racers = ([(_invidious_one, b) for b in _invidious_instances()]
+              + [(_piped_one, b) for b in _piped_instances()])
     errors = []
-    pool = ThreadPoolExecutor(max_workers=min(6, len(instances)))
+    pool = ThreadPoolExecutor(max_workers=min(8, len(racers)))
     try:
-        futures = {pool.submit(_invidious_one, base, vid): base
-                   for base in instances}
+        futures = {pool.submit(fn, base, vid): base for fn, base in racers}
         for fut in as_completed(futures, timeout=35):
             base = futures[fut]
             try:
@@ -452,24 +784,66 @@ def invidious_info(url):
 
 
 def _download_to(url, path):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    # Stream hosts (googlevideo, Invidious proxy) are dual-stack too:
+    # same Render Errno 101 risk, so stream over forced IPv4 first.
+    src = None
+    conn = None
     try:
-        src = urllib.request.urlopen(req, timeout=60)
+        src, conn, diag = _https_open_ipv4(
+            url, {"User-Agent": "Mozilla/5.0"}, timeout=60)
+        log.info("stream download ipv4 host=%s ip=%s via=%s",
+                 diag.get("host"), diag.get("ipv4"), diag.get("via"))
+    except Exception as e:
+        log.warning("stream ipv4 failed url=%s err=%s; urllib fallback",
+                    url[:100], e)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            src = urllib.request.urlopen(req, timeout=60)
+        except Exception:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+            src = urllib.request.urlopen(req, timeout=60, context=ctx)
+    try:
+        fh = open(path, "wb")
     except Exception:
-        import certifi
-        ctx = ssl.create_default_context(cafile=certifi.where())
-        src = urllib.request.urlopen(req, timeout=60, context=ctx)
-    with src, open(path, "wb") as fh:
+        if conn:
+            conn.close()
+        raise
+    with src, fh:
         while True:
-            chunk = src.read(1024 * 256)
+            try:
+                chunk = src.read(1024 * 256)
+            except http.client.IncompleteRead as e:
+                if e.partial:
+                    fh.write(e.partial)
+                break
             if not chunk:
                 break
             fh.write(chunk)
+    if conn:
+        conn.close()
     if os.path.getsize(path) < 1000:
         raise ValueError("downloaded stream too small")
 
+def _download_stream(info, fmt, path):
+    """Direct stream download; if that fails, via the Invidious
+    instance's own proxy (/latest_version?local=true), which avoids a
+    direct googlevideo connection from this server entirely."""
+    try:
+        _download_to(fmt["url"], path)
+        return
+    except Exception as e:
+        base = info.get("_fallback_source") or ""
+        if info.get("extractor_key") != "InvidiousFallback" or not base:
+            raise
+        proxy_url = (f"{base}/latest_version?id={info.get('id')}"
+                     f"&itag={fmt.get('format_id')}&local=true")
+        log.warning("direct stream failed (%s); trying instance proxy %s",
+                    e, proxy_url)
+        _download_to(proxy_url, path)
+
 def invidious_download(url, base_opts):
-    """Download via Invidious streams + ffmpeg merge. Returns (info, path)."""
+    """Download via Invidious/Piped streams + ffmpeg merge. (info, path)."""
     info = invidious_info(url)
     fmt = str(base_opts.get("format") or "")
     title = re.sub(r"[\\/:*?\"<>|]+", " ", info.get("title") or "video")
@@ -488,7 +862,7 @@ def invidious_download(url, base_opts):
             if pp.get("preferredquality"):
                 quality = str(pp["preferredquality"])
         src = os.path.join(tmpdir, "audio.in")
-        _download_to(audios[0]["url"], src)
+        _download_stream(info, audios[0], src)
         out = os.path.join(DOWNLOAD_DIR, f"{title}.mp3")
         subprocess.run(["ffmpeg", "-y", "-i", src, "-vn",
                         "-codec:a", "libmp3lame", "-b:a", f"{quality}k", out],
@@ -519,12 +893,12 @@ def invidious_download(url, base_opts):
         raise ValueError("no video stream in fallback")
     out = os.path.join(DOWNLOAD_DIR, f"{title}.mp4")
     if chosen["acodec"] != "none":
-        _download_to(chosen["url"], out)
+        _download_stream(info, chosen, out)
         return info, out
     vpath = os.path.join(tmpdir, "video.in")
     apath = os.path.join(tmpdir, "audio.in")
-    _download_to(chosen["url"], vpath)
-    _download_to(audios[0]["url"], apath)
+    _download_stream(info, chosen, vpath)
+    _download_stream(info, audios[0], apath)
     subprocess.run(["ffmpeg", "-y", "-i", vpath, "-i", apath,
                     "-c", "copy", "-movflags", "+faststart", out],
                    check=True, capture_output=True, timeout=900)
@@ -603,20 +977,33 @@ def api_diag_youtube():
     """Live diagnosis: which Invidious instances answer from THIS server IP."""
     vid = (request.args.get("v") or "jNQXAC9IVRw").strip()
     results = []
-    for base in _invidious_instances():
+    racers = ([("invidious", _invidious_one, b)
+               for b in _invidious_instances()]
+              + [("piped", _piped_one, b) for b in _piped_instances()])
+    for kind, fn, base in racers:
+        host = urlparse(base).hostname
         started = time.time()
         try:
-            info = _invidious_one(base, vid)
-            results.append({"instance": base, "ok": True,
+            info = fn(base, vid)
+            results.append({"instance": base, "kind": kind, "ok": True,
                             "seconds": round(time.time() - started, 1),
                             "title": info.get("title"),
-                            "formats": len(info.get("formats") or [])})
+                            "formats": len(info.get("formats") or []),
+                            "ipv4": info.get("_ipv4_diag")})
         except Exception as e:
-            results.append({"instance": base, "ok": False,
+            ips, source = resolve_ipv4(host)
+            results.append({"instance": base, "kind": kind, "ok": False,
                             "seconds": round(time.time() - started, 1),
-                            "error": str(e)[:240]})
+                            "error": str(e)[:240],
+                            "ipv4": _LAST_HTTP_DIAG.get(host) or {
+                                "host": host, "ipv4_all": ips,
+                                "resolve_source": source}})
     return jsonify(video=vid, bgutil_pot_url=bool(
-        os.environ.get("BGUTIL_POT_URL")), results=results)
+        os.environ.get("BGUTIL_POT_URL")),
+        note="ipv4.via=ipv4-direct means A-record connect with hostname "
+             "SNI/Host (Render has no IPv6 route; dual-stack hosts "
+             "otherwise fail Errno 101)",
+        results=results)
 
 @app.route("/")
 def home():
@@ -821,9 +1208,13 @@ def api_download():
             data = None
             for c in candidates:
                 try:
-                    req = urllib.request.Request(c, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=20) as r:
-                        data = r.read()
+                    try:
+                        _st, _hd, data, _dg = _https_get_ipv4(
+                            c, {"User-Agent": "Mozilla/5.0"}, timeout=20)
+                    except Exception:
+                        req = urllib.request.Request(c, headers={"User-Agent": "Mozilla/5.0"})
+                        with urllib.request.urlopen(req, timeout=20) as r:
+                            data = r.read()
                     if len(data) > 2000:
                         break
                 except Exception:
