@@ -5,6 +5,8 @@ Paste a link; the platform is detected automatically (YouTube, Instagram, Facebo
 - Instagram Reels: full reel video in available qualities, separate MP3 audio (320/192/128/64 kbps), reel cover image (JPG)
 - Facebook / X / TikTok / other: video, MP3 audio, cover/thumbnail where available
 
+After Fetch, a playable preview (reel/video player with cover poster) shows before download; if the stream is blocked, the cover/thumbnail image shows instead.
+
 Free of cost, unlimited downloads, no ads, no paywall.
 
 Public Instagram reels work without login in most cases. Reels from private accounts, or reels Instagram asks login for, cannot be downloaded and the app shows a clear message. Private and age-restricted YouTube videos cannot be downloaded. Platforms can still rate-limit or block some downloads from their side.

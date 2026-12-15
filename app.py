@@ -88,6 +88,27 @@ def api_info():
             by_size[(w, h)] = {"label": label, "width": w, "height": h,
                                 "format_id": f.get("format_id"), "ext": f.get("ext")}
     qualities = sorted(by_size.values(), key=lambda q: q["label"])
+    # Preview stream: direct playable URL, prefer combined mp4 (video+audio)
+    # up to 720p so it loads fast on phone; video-only is fine (muted preview).
+    preview_url, preview_label = None, None
+    cands = []
+    for f in info.get("formats") or []:
+        if f.get("vcodec") in (None, "none") or not f.get("url"):
+            continue
+        if str(f.get("protocol", "")).startswith(("m3u8", "http_dash")):
+            continue
+        h = f.get("height") or 0
+        score = (1 if f.get("acodec") not in (None, "none") else 0,
+                 1 if f.get("ext") == "mp4" else 0,
+                 1 if str(f.get("vcodec", "")).startswith("avc1") else 0,
+                 -abs(min(h, 720) - 480) if h else -999)
+        cands.append((score, f))
+    if cands:
+        cands.sort(key=lambda x: x[0], reverse=True)
+        pf = cands[0][1]
+        preview_url = pf["url"]
+        if pf.get("width") and pf.get("height"):
+            preview_label = f"{min(pf['width'], pf['height'])}p preview"
     thumbs = best_thumbnails(info)
     thumb = thumbs[0] if thumbs else None
     if platform == "YouTube" and info.get("id"):
@@ -97,6 +118,7 @@ def api_info():
         duration=info.get("duration"), uploader=info.get("uploader") or info.get("channel"),
         extractor=info.get("extractor_key"), qualities=qualities,
         platform=platform, cover_label=cover_label(platform),
+        preview_url=preview_url, preview_label=preview_label,
     )
 
 @app.route("/api/download")
@@ -202,6 +224,8 @@ button{padding:15px 22px;border:0;border-radius:12px;background:#c6f21a;color:#1
 button:disabled{opacity:.5}
 .card{margin-top:26px;border:1px solid #2a2a26;border-radius:16px;padding:18px;display:none;background:#121210}
 .card img{width:100%;border-radius:12px}
+.card video{width:100%;max-height:70vh;border-radius:12px;background:#000;display:none}
+.prevlabel{color:#c6f21a;font-size:13px;font-weight:700;margin:0 0 8px;text-transform:uppercase;letter-spacing:1px}
 .card h2{font-size:20px;margin:14px 0 4px}
 .meta{color:#a8a29a;font-size:14px}
 .btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
@@ -217,7 +241,9 @@ button:disabled{opacity:.5}
 <div class="meta" id="platform" style="margin-top:12px"></div>
 <div class="err" id="err"></div>
 <div class="card" id="card">
-<img id="thumb" alt="Thumbnail">
+<div class="prevlabel" id="prevlabel">Preview before download</div>
+<video id="preview" controls muted playsinline preload="metadata"></video>
+<img id="thumb" alt="Cover / Thumbnail">
 <h2 id="title"></h2><div class="meta" id="meta"></div>
 <div class="btns">
 <span id="videoBtns" style="display:contents"></span>
@@ -254,7 +280,15 @@ async function fetchInfo(){
   current=url;
   var platform=d.platform||detectPlatform(url), ig=platform==='Instagram';
   document.getElementById('platform').textContent='Platform detected: '+platform;
-  document.getElementById('thumb').src='/api/download?url='+encodeURIComponent(url)+'&kind=cover&inline=1';
+  var cover='/api/download?url='+encodeURIComponent(url)+'&kind=cover&inline=1';
+  var img=document.getElementById('thumb'),vid=document.getElementById('preview');
+  img.src=cover;img.style.display='block';
+  vid.pause();vid.removeAttribute('src');vid.style.display='none';vid.poster=cover;
+  document.getElementById('prevlabel').textContent=(ig?'Reel preview':'Video preview')+' before download'+(d.preview_label?' ('+d.preview_label+')':'');
+  if(d.preview_url){
+    vid.src=d.preview_url;vid.style.display='block';img.style.display='none';
+    vid.onerror=function(){vid.style.display='none';img.style.display='block';};
+  }
   document.getElementById('title').textContent=d.title||'Video';
   const mins=d.duration?Math.floor(d.duration/60)+':'+String(d.duration%60).padStart(2,'0'):'';
   var qs=d.qualities||[];
