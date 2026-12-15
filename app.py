@@ -972,6 +972,132 @@ def get_info(url):
     return info
 
 
+
+# ---- YouTube blocked fallback: oEmbed + thumbnail + timedtext ----
+# No API key needed. When yt-dlp/Invidious are bot-blocked on a datacenter
+# IP, the user still gets: title/author via YouTube oEmbed, thumbnail JPG
+# (maxresdefault, hqdefault fallback), an official iframe embed preview,
+# and a transcript attempt via the timedtext captions endpoints.
+# Video/audio download stays honestly marked blocked on this server.
+def _fetch_text_direct(url, timeout=15):
+    """Plain urllib first (fast for youtube.com oEmbed/timedtext, also
+    behind a proxy); IPv4-forced path as fallback for Render."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                return r.read().decode("utf-8", "replace")
+        except Exception:
+            return _fetch_text(url)
+
+def _youtube_oembed(url):
+    oembed_url = ("https://www.youtube.com/oembed?url="
+                  + quote(url, safe="") + "&format=json")
+    try:
+        return json.loads(_fetch_text_direct(oembed_url))
+    except Exception as e:
+        log.warning("youtube oembed failed url=%s err=%s", url[:100], e)
+        return {}
+
+def _timedtext_tracks(vid):
+    """Caption tracks from timedtext type=list; [] if none/blocked."""
+    try:
+        raw = _fetch_text_direct(
+            f"https://www.youtube.com/api/timedtext?v={vid}&type=list")
+    except Exception as e:
+        log.warning("timedtext list failed vid=%s err=%s", vid, e)
+        return []
+    tracks = []
+    for m in re.finditer(r"<track\b([^>]*)/?>", raw or ""):
+        attrs = m.group(1)
+        def _a(name):
+            mm = re.search(name + r'="([^"]*)"', attrs)
+            return html.unescape(mm.group(1)) if mm else ""
+        lang = _a("lang_code")
+        if lang:
+            tracks.append({"language": lang, "name": _a("name"),
+                           "kind": _a("kind")})
+    return tracks
+
+def _timedtext_cues(vid, lang, kind="", name=""):
+    from urllib.parse import urlencode
+    params = {"v": vid, "lang": lang, "fmt": "json3"}
+    if kind:
+        params["kind"] = kind
+    if name:
+        params["name"] = name
+    url = "https://www.youtube.com/api/timedtext?" + urlencode(params)
+    try:
+        raw = _fetch_text_direct(url)
+    except Exception as e:
+        log.warning("timedtext fetch failed vid=%s lang=%s err=%s", vid, lang, e)
+        return []
+    if not (raw or "").strip():
+        return []
+    return parse_captions(raw, "json3")
+
+def youtube_timedtext_transcript(vid):
+    """Best timedtext transcript: English, then Hindi, then any track.
+
+    Returns (cues, language, source) or ([], None, None). Verifies by
+    actually fetching cues, so transcript_available is never claimed
+    when YouTube returns an empty timedtext body (seen Dec 2026)."""
+    tracks = _timedtext_tracks(vid)
+    attempts = []
+    if tracks:
+        tracks.sort(key=lambda t: (_lang_rank(t["language"]),
+                                   1 if t["kind"] == "asr" else 0))
+        attempts = [(t["language"], t["kind"], t["name"]) for t in tracks]
+    else:
+        # List endpoint empty/blocked: still try the common languages.
+        attempts = [("en", "", ""), ("en", "asr", ""),
+                    ("hi", "", ""), ("hi", "asr", "")]
+    for lang, kind, name in attempts[:6]:
+        cues = _timedtext_cues(vid, lang, kind, name)
+        if cues:
+            source = "Auto captions" if kind == "asr" else "Subtitles"
+            return cues, lang, source
+    return [], None, None
+
+def youtube_blocked_fallback(url, platform):
+    """Usable result even when YouTube blocks this server's IP."""
+    vid = youtube_video_id(url)
+    if not vid:
+        return None
+    oembed = _youtube_oembed(url)
+    cues, lang, source = youtube_timedtext_transcript(vid)
+    note = ("YouTube is blocking video and audio downloads from this "
+            "server right now, so video/audio download is not available "
+            "here at the moment. Thumbnail, preview and transcript "
+            "(where captions exist) still work below. YouTube video "
+            "download works in the laptop version.")
+    return {
+        "id": vid,
+        "title": oembed.get("title") or "YouTube video",
+        "uploader": oembed.get("author_name"),
+        "duration": None,
+        "thumbnail": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
+        "thumbnail_maxres": f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg",
+        "thumbnail_hq": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
+        "embed_url": f"https://www.youtube.com/embed/{vid}",
+        "preview_url": None,
+        "preview_label": "YouTube preview",
+        "qualities": [],
+        "platform": platform,
+        "cover_label": "Thumbnail",
+        "download_blocked": True,
+        "blocked_note": note,
+        "transcript_available": bool(cues),
+        "transcript_language": lang,
+        "transcript_source": source,
+        "_fallback": "youtube-oembed-timedtext",
+    }
+
 @app.route("/api/diag/youtube")
 def api_diag_youtube():
     """Live diagnosis: which Invidious instances answer from THIS server IP."""
@@ -1024,6 +1150,12 @@ def api_info():
     try:
         info = get_info(url)
     except Exception as e:
+        if is_youtube(platform):
+            fb = youtube_blocked_fallback(url, platform)
+            if fb:
+                log.warning("youtube blocked fallback served vid=%s", fb["id"])
+                return jsonify(**{k: v for k, v in fb.items()
+                                  if not k.startswith("_")})
         return jsonify(error=clean_error(e, url), platform=platform), 400
     # One entry per resolution, prefer H.264 (plays everywhere) at same size.
     by_size = {}
@@ -1115,6 +1247,9 @@ def api_info():
         extractor=info.get("extractor_key"), qualities=qualities,
         platform=platform, cover_label=cover_label(platform),
         preview_url=preview_url, preview_label=preview_label,
+        embed_url=(f"https://www.youtube.com/embed/{info['id']}"
+                   if is_youtube(platform) and info.get("id") else None),
+        download_blocked=False, blocked_note=None,
         **transcript_meta(info),
     )
 
@@ -1178,6 +1313,24 @@ def api_download():
         try:
             info = get_info(url)
         except Exception as e:
+            if is_youtube(platform) and youtube_video_id(url):
+                vid = youtube_video_id(url)
+                cues, lang, _src = youtube_timedtext_transcript(vid)
+                if cues:
+                    content = (transcript_srt(cues) if fmt == "srt"
+                               else transcript_txt(cues))
+                    oembed = _youtube_oembed(url)
+                    title = re.sub(r"[\\/:*?\"<>|]+", " ",
+                                   oembed.get("title") or "video")
+                    title = re.sub(r"\s+", " ", title).strip()[:80] or "video"
+                    fname = f"{title} transcript ({lang}).{fmt}"
+                    return Response(
+                        content, mimetype="text/plain; charset=utf-8",
+                        headers={"Content-Disposition":
+                                 f"attachment; filename*=UTF-8''{quote(fname)}"})
+                return ("No transcript or captions are available for this "
+                        "video. Transcript works when the video has "
+                        "subtitles or automatic captions."), 404
             return clean_error(e, url), 400
         track = pick_caption_track(info)
         if not track:
@@ -1201,7 +1354,15 @@ def api_download():
                 f"attachment; filename*=UTF-8''{quote(fname)}"})
     if kind in ("thumbnail", "cover"):
         try:
-            info = get_info(url)
+            try:
+                info = get_info(url)
+            except Exception:
+                if not (is_youtube(platform) and youtube_video_id(url)):
+                    raise
+                vid = youtube_video_id(url)
+                info = {"id": vid, "thumbnails": [
+                    {"url": f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg"},
+                    {"url": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg"}]}
             # Instagram: yt-dlp thumbnail list, biggest (reel cover) first.
             candidates = best_thumbnails(info)
             if not candidates:
@@ -1209,7 +1370,9 @@ def api_download():
             # YouTube: try highest quality thumbnail first
             vid = info.get("id")
             if is_youtube(platform) and vid:
-                candidates = [f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+                candidates = [f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg",
+                              f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
+                              f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
                               f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"] + candidates
             data = None
             for c in candidates:
@@ -1460,10 +1623,12 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
 <div class="preview-side">
 <div class="prevlabel" id="prevlabel">Preview</div>
 <video id="preview" controls playsinline preload="metadata"></video>
+<iframe id="embed" title="YouTube preview" allowfullscreen referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" style="display:none;width:100%;aspect-ratio:16/9;max-height:70vh;border:0;border-radius:16px;background:#0c120e"></iframe>
 <img id="thumb" alt="Video Thumbnail">
 <h2 id="title"></h2><div class="meta" id="meta"></div>
 </div>
 <div>
+<div class="err" id="blockedNote" style="margin:0 0 18px"></div>
 <div class="group"><h3 id="videoGroupTitle">Video Quality</h3>
 <div class="btns" id="videoBtns"></div></div>
 <div class="group"><h3 id="audioGroupTitle">Audio Quality</h3>
@@ -1596,13 +1761,18 @@ async function fetchInfo(){
   var platform=d.platform||detectPlatform(url), ig=platform==='Instagram';
   document.getElementById('platform').textContent='Platform detected: '+platform;
   var cover='/api/download?url='+encodeURIComponent(url)+'&kind=cover&inline=1';
-  var img=document.getElementById('thumb'),vid=document.getElementById('preview');
-  img.src=cover;img.style.display='block';
+  var img=document.getElementById('thumb'),vid=document.getElementById('preview'),emb=document.getElementById('embed');
+  img.src=d.thumbnail||cover;img.style.display='block';
   vid.pause();vid.removeAttribute('src');vid.style.display='none';vid.poster=cover;
+  emb.removeAttribute('src');emb.style.display='none';
+  var bn=document.getElementById('blockedNote');
+  if(d.download_blocked&&d.blocked_note){bn.textContent=d.blocked_note;bn.style.display='block';}else{bn.style.display='none';}
   document.getElementById('prevlabel').textContent=(ig?'Reel Preview':'Video Preview')+(d.preview_label?' - '+d.preview_label.replace(' preview',''):'');
   if(d.preview_url){
     vid.muted=false;vid.volume=1;vid.src=d.preview_url;vid.style.display='block';img.style.display='none';
     vid.onerror=function(){vid.style.display='none';img.style.display='block';};
+  }else if(d.embed_url){
+    emb.src=d.embed_url;emb.style.display='block';img.style.display='none';
   }
   document.getElementById('title').textContent=d.title||'Video';
   const mins=d.duration?Math.floor(d.duration/60)+':'+String(d.duration%60).padStart(2,'0'):'';
@@ -1613,9 +1783,13 @@ async function fetchInfo(){
   document.getElementById('audioGroupTitle').textContent=ig?'Reel Audio Quality':'Audio Quality';
   document.getElementById('coverGroupTitle').textContent=ig?'Reel Cover':'Thumbnail';
   var vb=document.getElementById('videoBtns');vb.innerHTML='';
-  var best=document.createElement('a');best.className='v';best.textContent='Best Quality';best.title='Download video in best quality';best.href='/api/download'+q+'&kind=video';vb.appendChild(best);
-  qs.slice().reverse().forEach(function(item){var a=document.createElement('a');a.className='v';a.textContent=item.label+'p';a.title='Download video '+item.label+'p';a.href='/api/download'+q+'&kind=video&label='+item.label+(item.format_id?'&format_id='+encodeURIComponent(item.format_id):'&height='+item.height);vb.appendChild(a);});
-  [320,192,128,64].forEach(function(k){var el=document.getElementById('dlAudio'+k);el.textContent='MP3 '+k+' kbps';el.title='Download audio MP3 '+k+' kbps';el.href='/api/download'+q+'&kind=audio&quality='+k;});
+  if(d.download_blocked){
+    var na=document.createElement('a');na.className='v';na.textContent='Video download blocked on this server';na.href='#';na.style.opacity='.45';na.style.pointerEvents='none';na.style.gridColumn='1/-1';vb.appendChild(na);
+  }else{
+    var best=document.createElement('a');best.className='v';best.textContent='Best Quality';best.title='Download video in best quality';best.href='/api/download'+q+'&kind=video';vb.appendChild(best);
+    qs.slice().reverse().forEach(function(item){var a=document.createElement('a');a.className='v';a.textContent=item.label+'p';a.title='Download video '+item.label+'p';a.href='/api/download'+q+'&kind=video&label='+item.label+(item.format_id?'&format_id='+encodeURIComponent(item.format_id):'&height='+item.height);vb.appendChild(a);});
+  }
+  [320,192,128,64].forEach(function(k){var el=document.getElementById('dlAudio'+k);el.textContent='MP3 '+k+' kbps';el.title='Download audio MP3 '+k+' kbps';el.href='/api/download'+q+'&kind=audio&quality='+k;el.style.opacity=d.download_blocked?'.45':'';el.style.pointerEvents=d.download_blocked?'none':'';});
   var th=document.getElementById('dlThumb');th.textContent='Download '+(d.cover_label||'Thumbnail');th.href='/api/download'+q+'&kind=cover';
   var tm=document.getElementById('transcriptMeta');
   var tt=document.getElementById('dlTranscriptTxt'),ts=document.getElementById('dlTranscriptSrt');

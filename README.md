@@ -103,3 +103,24 @@ Supported Platforms, FAQ and footer sections. After Fetch, the result card
 shows preview with sound on the left and Video Quality, Audio Quality,
 Thumbnail/Cover and Transcript download groups on the right (stacked on
 mobile). Original design and text, mobile responsive.
+
+## YouTube blocked fallback (oEmbed + thumbnail + timedtext)
+
+If yt-dlp and the Invidious/Piped fallback are both bot-blocked for a
+YouTube link (typical on a datacenter IP), Fetch still returns a usable
+result instead of only an error, with no YouTube API key needed:
+
+- Video ID extracted from the link (watch, youtu.be, Shorts, live, embed)
+- Title and channel via YouTube oEmbed
+- Thumbnail download: `https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg`,
+  falling back to `hqdefault.jpg`
+- Preview via the official YouTube iframe embed player
+- Transcript attempt via the timedtext captions endpoints
+  (`/api/timedtext?type=list`, then the best track in json3, English first,
+  then Hindi; TXT and SRT). Availability is only claimed after cues are
+  actually fetched, because YouTube sometimes returns an empty timedtext
+  body.
+- Video/audio buttons are shown disabled with a clear note that video and
+  audio download is blocked on this server right now; thumbnail and
+  transcript sections stay active. YouTube video download works in the
+  laptop version.
