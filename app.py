@@ -3167,7 +3167,7 @@ def api_download():
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#0d1126">
 <link rel="preconnect" href="https://i.ytimg.com" crossorigin>
 <link rel="dns-prefetch" href="https://www.youtube.com">
 <title>Social Video Downloader - Free Video, Audio, Thumbnail and Transcript</title>
@@ -3299,6 +3299,13 @@ footer{margin-top:70px;background:#14201a;color:#b9c4ba;padding:44px 0 34px}
  section{padding:46px 0 4px}
  .sec-head h2{font-size:27px}
 }
+
+/* Browser compat fallbacks */
+:focus{outline:3px solid #d9a441;outline-offset:2px}
+html,body{overflow-x:hidden}
+a,button,select,input{min-height:44px}
+img,video,iframe{max-width:100%}
+@supports not (aspect-ratio:16/9){img,video,iframe{height:auto}}
 </style></head><body>
 <header><div class="wrap nav">
 <a class="logo" href="#top"><span class="logo-mark">S</span><span>Social Video Downloader<small>Free - No Ads</small></span></a>
@@ -3482,7 +3489,7 @@ function showPlatform(){
 }
 async function pasteLink(){
  try{
-  var t=await navigator.clipboard.readText();
+  if(!navigator.clipboard||!navigator.clipboard.readText)throw new Error('no clipboard');var t=await navigator.clipboard.readText();
   if(t){document.getElementById('url').value=t.trim();showPlatform();}
  }catch(e){document.getElementById('url').focus();}
 }
